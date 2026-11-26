@@ -86,6 +86,8 @@ def main():
     ap.add_argument("--arm", help="one of " + ", ".join(a for a, _ in ARMS))
     ap.add_argument("--all", action="store_true", help="every arm, in the order above")
     ap.add_argument("--items", type=int, default=0, help="the first N items only (0: all 26)")
+    ap.add_argument("--max-prompt", type=int, default=0,
+                    help="keep only the last N prompt ids (a smoke test; 0: the item's whole prompt)")
     ap.add_argument("--runs", type=int, default=2, help="processes an item (default 2)")
     ap.add_argument("--max-context", type=int, default=0, help="default: the longest prompt + 128")
     ap.add_argument("--timeout", type=int, default=3600)
@@ -96,6 +98,9 @@ def main():
     items = load_set(a.set)
     if a.items > 0:
         items = items[:a.items]
+    if a.max_prompt > 0:
+        for it in items:
+            it["prompt"] = it["prompt"][-a.max_prompt:]
     longest = max(len(i["prompt"]) + len(i["cont"]) for i in items)
     ctx = a.max_context or longest + 128
     arms = ARMS if a.all else [(n, o) for n, o in ARMS if n == a.arm]
