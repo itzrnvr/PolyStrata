@@ -2324,7 +2324,9 @@ static bool zdbg_on() {
 }
 void zha_debug_sync(void* stream, const char* tag, long long pos, int rows, int built, int cap) {
     if (!zdbg_on()) return;
-    if (pos < 130000 && rows > 4) return;   // the fault is at the long context's end: the early prefill runs at speed
+    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(cs(stream), &capturing);
+    if (capturing != cudaStreamCaptureStatusNone) return;   // a sync is illegal inside a graph capture
     const cudaError_t e = cudaStreamSynchronize(cs(stream));
     {
         int flag = 0;

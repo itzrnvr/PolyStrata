@@ -28,6 +28,7 @@ public:
     Workers& operator=(const Workers&) = delete;
 
     void run(int n, const std::function<void(int)>& fn);
+    void wait();   ///< block until no batch is running and every worker is idle (a caller about to pull their pages)
     int threads() const { return (int) th_.size() + 1; }
 
 private:

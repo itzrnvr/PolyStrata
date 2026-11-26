@@ -1799,6 +1799,11 @@ void Engine::shrink_cache(size_t bytes) {
     // another program takes VRAM), which is exactly the change the freeze is there to keep out.  A frozen
     // answer's cache is the one its first token saw; the request after it may size it again.
     if (freeze_experts_) return;
+    // A ZHA recap (or cover()/mind_vram()) can ask for VRAM mid-answer while the doorbell's workers still read the
+    // experts' weights: wait for them before moving slots or unmapping pages, or a worker reads a page pulled out
+    // from under it.  DFlash2's VRAM use makes the shrink deep enough to hit this on a long prompt.
+    if (aside_) aside_->finish();
+    if (workers_) workers_->wait();
     size_t cut = arena_.mapped;
     for (size_t i = arena_.pieces.size(); i > 0 && arena_.mapped - cut < bytes; --i) cut -= arena_.pieces[i - 1].second;
     settle_swaps();
@@ -2830,6 +2835,8 @@ void Engine::widen_stage() {
 // up for it, the most used experts it lacks.
 void Engine::narrow_stage() {
     if (!stage_lent_) return;
+    if (aside_) aside_->finish();
+    if (workers_) workers_->wait();
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
     ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
     vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
@@ -2890,6 +2897,8 @@ int Engine::grow_cache(size_t bytes, bool later) {
     if (!vmm_ || !exp_) return 0;
     // As shrink_cache(): a frozen answer's cache does not change under it.
     if (freeze_experts_) return 0;
+    if (aside_) aside_->finish();
+    if (workers_) workers_->wait();
     later = later && n_swap_ > 0;
     settle_swaps();
     ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
@@ -3087,6 +3096,10 @@ void Engine::follow(int written) {
     // uploads themselves go on: the followers fill their slots, and unfreeze_experts() lets the next request's
     // first token claim them.
     if (freeze_experts_) return;
+    // follow() runs on the upload aside too (vram_ahead): it gives back mirror slots and re-points mirror_of_ while
+    // the CPU's experts may still read the pointers a call captured.  Wait for the workers to be idle before touching
+    // the mirror, or a worker reads a slot given back under it (DFlash2 + ZHA's VRAM pressure makes this happen).
+    if (workers_) workers_->wait();
     const size_t ne = (size_t) n_expert_;
 #if !defined(STRATA_GPU_METAL)
     // card_far_ or the doorbell: the calls routed on the card counted their picks on the card (moe_card()).  The
@@ -3732,6 +3745,13 @@ void Engine::load(const Options& o) {
     start_swaps();
     reset();
     build_mirror();
+    if (std::getenv("STRATA_ZHA_DEBUG")) {   // DEBUG: map the fault address to a region (file view / mirror / arena / stage)
+        const uint8_t* mir = nullptr;
+        for (size_t i = 0; i < mirror_of_.size() && !mir; ++i) mir = mirror_of_[i];
+        std::fprintf(stderr, "strata-poly: REGIONS exp_down[0]=%p mirror=%p arena(exp_)=%p stage=%p pool=%p\n",
+                     (const void*) (layers_.empty() ? nullptr : layers_[0].exp_down), (const void*) mir,
+                     (const void*) exp_, (const void*) stage_, (const void*) pool_.get());
+    }
     std::vector<std::pair<int, int>> outside;
     if (opt_.lock_experts && mirror_of_.empty()) {   // the mirror's pages are pinned already
         locked_.assign(layers_.size() * (size_t) n_expert_, 0);

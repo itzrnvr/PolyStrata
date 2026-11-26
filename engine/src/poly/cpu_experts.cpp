@@ -205,6 +205,13 @@ void Workers::loop(int i) {
     }
 }
 
+void Workers::wait() {
+    if (in_task) return;   // a task's own batch already waits for its workers below
+    while (cur_.load(std::memory_order_acquire) != nullptr) _mm_pause();
+    for (Busy& w : busy_)
+        while (w.on.load(std::memory_order_acquire) != 0) _mm_pause();
+}
+
 void Workers::run(int n, const std::function<void(int)>& fn) {
     if (n <= 0) return;
     // One task is nothing to share out.  And a task that shares out work of its own does it alone: there is one
