@@ -50,6 +50,21 @@ selection kernels (pick_select_dec, select, select_tile, tile2, tile3). Restores
 the invariant selection <= max_sel < pool (the R3 guard). Ties resolve to the
 lowest chunk indices, bit-stable across runs.
 
-## Next
-- 140K + 250K verification runs.
-- Controls if still unclear: POOL=0 (non-cached decode), MAX=1 (tiny selection).
+## Verified
+ZHA-only 250K (no drafter): 249,626 tokens, 961.6 prefill / 39.0 decode, no crash (`56b7923`).
+
+## Separate open race: DFlash2+ZHA combo / STRATA_INK_FLASH=0 (host AV)
+A CPU-expert worker reads a model file view (mirror=NULL, pool=NULL) that becomes MEM_FREE mid-request
+(intermittent). `Workers::wait()` quiesce before shrink/grow/narrow/follow (`7b7c6c2`) did NOT close it;
+startup file-remap paths (`drop_mapping`, `recheck_unbuffered`) are not taken for this config. The exact
+mid-request unmap mutator is unidentified.
+
+**Resolution (outcome b, `409cf5d`): growth off by construction for contexts > 64K.** `zha_alloc`
+pre-allocates the full summary room at load when `max_context > 65536`, logged ("ZHA summaries
+pre-allocated… growth off by construction"). Removes the mid-answer growth trigger from the default
+long-context path — no env var the user must know. Growth stays for ≤64K. Cost: summaries hold VRAM at
+load (250K prefill 869 vs 961 tok/s). 250K default proof pending GPU availability.
+
+**Outcome a (close the race, future):** instrument `UnmapViewOfFile`/`cuMemUnmap`/`VirtualFree` callers
+with a worker-idle check, or refcount the file view per in-flight worker, or re-resolve the worker's
+pointer after any remap; then re-enable growth for long contexts.
