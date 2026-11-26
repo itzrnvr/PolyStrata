@@ -321,9 +321,38 @@ void Inkling2::load_geometry() {
     }
 
     loopcd_ = loopcd_from_env();
-    if (loopcd_.mode != LoopCdOpts::Off)
+    // --loopcd / --loopcd-w / --loopcd-pass (main.cpp) over the environment: the command line wins.
+    if (!opt_.loopcd.empty()) loopcd_cli("--loopcd", opt_.loopcd.c_str(), loopcd_);
+    if (opt_.loopcd_w >= 0.f) {
+        char text[32];
+        std::snprintf(text, sizeof text, "%.9g", (double) opt_.loopcd_w);
+        loopcd_cli("--loopcd-w", text, loopcd_);
+    }
+    if (opt_.loopcd_pass > 0) {
+        char text[16];
+        std::snprintf(text, sizeof text, "%d", opt_.loopcd_pass);
+        loopcd_cli("--loopcd-pass", text, loopcd_);
+    }
+    loopcd_.adaptive = loopcd_.mode == LoopCdOpts::Adaptive;
+    if (loopcd_.mode != LoopCdOpts::Off) {
         std::fprintf(stderr, "strata-poly: LoopCD %s (w %.3f, ref pass %d of %d)\n",
                      loopcd_mode_name(loopcd_.mode), (double) loopcd_.omega, loopcd_.ref_pass, n_pass_);
+        if (loopcd_coda_on()) {   // the reference coda runs inside the layer loop: no layer may be a recorded graph
+            opt_.graphs = false;   // (a capture inside a capture fails: "another capture is in progress")
+            std::fprintf(stderr, "strata-poly: LoopCD %s: recorded launches are off (the reference coda runs between "
+                                 "the layers)\n", loopcd_mode_name(loopcd_.mode));
+        }
+        if (n_pass_ < 2 || loopcd_.ref_pass >= n_pass_) {
+            std::fprintf(stderr, "strata-poly: LoopCD needs n_pass > ref_pass (this loop: %d passes): off\n", n_pass_);
+            loopcd_.mode = LoopCdOpts::Off;
+            loopcd_.adaptive = false;
+        } else if (zha_on_ && loopcd_coda_on()) {
+            std::fprintf(stderr, "strata-poly: LoopCD %s with STRATA_INK_ZHA: off (the index's rows are not saved)\n",
+                         loopcd_mode_name(loopcd_.mode));
+            loopcd_.mode = LoopCdOpts::Off;
+            loopcd_.adaptive = false;
+        }
+    }
 
     const MetaValue* pattern = find("attention.sliding_window_pattern");
     need(pattern && pattern->type == MetaType::ARRAY && (int) pattern->items.size() >= n_layer_,
@@ -1047,7 +1076,20 @@ void Inkling2::assign_scratch() {
     for (float*& b : bl_) b = fbuf(e);
     bank_ = fbuf(e);
     bank_out_ = fbuf(e);
-    if (loopcd_.mode != LoopCdOpts::Off) loopcd_ref_ = fbuf(e);   // gated: the default scratch is unchanged
+    if (loopcd_.mode != LoopCdOpts::Off) {   // gated: the default scratch is unchanged
+        loopcd_ref_ = fbuf(e);
+        loopcd_ref_block_ = fbuf(e);        // the reference pass's bl_[(core_end_-1)/blk_]
+        if (loopcd_coda_on()) {
+            loopcd_last_ = fbuf(e);
+            loopcd_last_block_ = fbuf(e);
+            loopcd_h1n_ = fbuf(e);
+            loopcd_chunk_ = std::min(buf_rows_, kLoopCdChunk);
+            loopcd_z1_ = fbuf((size_t) loopcd_chunk_ * n_vocab_);
+            loopcd_w_row_ = fbuf(loopcd_chunk_);
+            loopcd_conv_ = fbuf((size_t) (n_layer_ - core_end_) * past_floats());
+            if (loopcd_.debug) loopcd_check_ = fbuf(e);
+        }
+    }
     std::copy(bl_, bl_ + kBlocks, home_);
     home_[kBlocks] = bank_;
     home_[kBlocks + 1] = bank_out_;
@@ -1619,6 +1661,7 @@ void Inkling2::flush_pending_convs() {
 
 void Inkling2::reset_call() {
     pass_ = 0;
+    loopcd_rows_ = 0;   // LoopCD's reference coda is a call's own: a new call has none until it runs one
     attn_mixed_il_ = -1;
     attn_mixed_pass_ = 0;
     pending_aconv_ = {};
@@ -1687,7 +1730,7 @@ void* Inkling2::grab(const std::function<void()>& work) {
 // A layer's head: part 1 its launches up to the keys and values, 2 the ones after the attention, 3 all of them.
 void Inkling2::head_part(Layer& L, int il, int n, int part) {
     Block& B = blocks_[(size_t) il];
-    if ((part & 1) && (ds_file_ || df2_pack_)) {   // the drafter's features: the inputs of three layer runs
+    if ((part & 1) && (ds_file_ || df2_pack_) && !loopcd_ref_running_) {   // the drafter's features: three layer runs
         const int visit = visit_of(il, pass_of(il));
         for (int k = 0; k < 3; ++k)
             if (visit == ds_visit_[k]) copy_rows(r_, ds_tap_ + (size_t) k * buf_rows_ * n_embd_, n);
@@ -1718,8 +1761,11 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
     const int core_block = core_start_ / blk_;
     const int n_bank = (core_end_ - core_start_) / blk_ - 1;
     if ((part & 1) && il == core_start_ && pass_ > 0) {
-        if (loopcd_.mode != LoopCdOpts::Off && pass_ == loopcd_.ref_pass && loopcd_.ref_pass < n_pass_)
+        if (loopcd_.mode != LoopCdOpts::Off && pass_ == loopcd_.ref_pass && loopcd_.ref_pass < n_pass_) {
             copy_rows(r_, loopcd_ref_, n);   // LoopCD: keep the reference pass's output before the restart
+            if (loopcd_coda_on())            // and the stream its coda's first layer mixes in
+                copy_rows(bl_[(core_end_ - 1) / blk_], loopcd_ref_block_, n);
+        }
         if (n_bank > 0) copy_rows(bl_[core_block + 1], bank_, n);
         copy_rows(r_, bank_out_, n);
         copy_rows(bl_[core_block], r_, n);
@@ -1736,8 +1782,41 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
 
     // LoopCD: extrapolate the final pass's state away from the reference pass before the coda reads it.
     if ((part & 1) && il == core_end_ && n_pass_ > 1 && loopcd_.mode == LoopCdOpts::Hidden &&
-        loopcd_.ref_pass < n_pass_)
+        loopcd_.ref_pass < n_pass_) {
+        const bool check = loopcd_.debug && loopcd_check_ != nullptr && !recording_;
+        if (check) copy_rows(r_, loopcd_check_, n);   // the state before the extrapolation, for the check below
         loopcd_hidden(r_, loopcd_ref_, n * n_embd_, loopcd_.omega, st_);
+        if (check) {   // STRATA_LOOPCD_DEBUG: r_ is r + w * (r - h_1), element for element
+            const size_t k = (size_t) n * n_embd_;
+            std::vector<float> got(k), before(k), h1(k);
+            ck(cudaMemcpyAsync(got.data(), r_, k * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "LoopCD check");
+            ck(cudaMemcpyAsync(before.data(), loopcd_check_, k * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+               "LoopCD check");
+            ck(cudaMemcpyAsync(h1.data(), loopcd_ref_, k * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "LoopCD check");
+            ck(cudaStreamSynchronize(cs(st_)), "LoopCD check");
+            size_t bad = 0;
+            double worst = 0;
+            for (size_t i = 0; i < k; ++i) {
+                const float want = fmaf(loopcd_.omega, before[i] - h1[i], before[i]);
+                if (got[i] != want) {
+                    ++bad;
+                    worst = std::max(worst, (double) std::fabs(got[i] - want));
+                }
+            }
+            std::fprintf(stderr,
+                         "strata-poly: LoopCD check: the coda's hidden input is r + w * (r - h_1) (%zu of %zu differ, "
+                         "worst %.3g)\n",
+                         bad, k, worst);
+            if (bad != 0) throw std::runtime_error("LoopCD: the hidden extrapolation is not r + w * (r - h_1)");
+            loopcd_dump("hr", loopcd_check_, k);   // h_R, h_1 and the coda's input, for the same check off the card
+            loopcd_dump("h1", loopcd_ref_, k);
+            loopcd_dump("in", r_, k);
+            ++loopcd_dumps_;
+        }
+    }
+    // LoopCD's logits and adaptive forms: the coda on the reference pass's state, once, before this one reads the
+    // last pass's (loopcd_reference_coda(), LOOPCD.md).
+    if ((part & 1) && il == core_end_) loopcd_reference_coda(n);
 
     // the attention's inputs: a mix of the streams so far, one for a window layer and one each for Q, K and V for
     // a full one
@@ -2270,8 +2349,8 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
 // The experts' sum through its convolution, onto the stream; after the last layer, the drafter's features.
 void Inkling2::layer_tail(Layer&, int il, int n) {
     tail_rows(il, n);
-    if (ds_file_ && il == n_layer_ - 1) ds_commit(n);
-    if (df2_pack_ && il == n_layer_ - 1) {
+    if (ds_file_ && il == n_layer_ - 1 && !loopcd_ref_running_) ds_commit(n);
+    if (df2_pack_ && il == n_layer_ - 1 && !loopcd_ref_running_) {
         output_rows(0, n, ds_tap_ + 3 * (size_t) buf_rows_ * n_embd_);   // tap 4: the post-output_norm state (graph-safe)
         df2_n_new_ = n; df2_pos0_ = pos_ - n;
         if (!recording_) ink::zha_debug_sync(st_, "df2_tap4", pos_, n, 0, 0);
@@ -2460,6 +2539,133 @@ void Inkling2::output_rows(int first, int rows, float* h) {
 void Inkling2::finish_logits(float* logits, int rows) {
     if (softcap_ > 0.f || n_unpadded_ < n_vocab_)
         ink_softcap(logits, n_unpadded_, n_vocab_, rows, softcap_ > 0.f ? softcap_ : INFINITY, st_);
+}
+
+// One line, the first time a call cannot be guided: the contrast is off for that call and the run says so once.
+void Inkling2::loopcd_note(const char* why) {
+    static bool said = false;
+    if (said) return;
+    said = true;
+    std::fprintf(stderr, "strata-poly: LoopCD %s leaves this call unguided: %s\n", loopcd_mode_name(loopcd_.mode),
+                 why);
+}
+
+// STRATA_LOOPCD_DUMP=<prefix>: <prefix>.<name>.f32 gets n floats, on the first guided call only (the checks below
+// are the same comparison in memory; this is the copy to inspect on another machine).
+void Inkling2::loopcd_dump(const char* name, const float* src, size_t n) {
+    const char* prefix = std::getenv("STRATA_LOOPCD_DUMP");
+    if (prefix == nullptr || *prefix == '\0' || loopcd_dumps_ != 0) return;
+    std::vector<float> host(n);
+    ck(cudaMemcpyAsync(host.data(), src, n * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "LoopCD dump");
+    ck(cudaStreamSynchronize(cs(st_)), "LoopCD dump");
+    const std::string path = std::string(prefix) + "." + name + ".f32";
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr) throw std::runtime_error("LoopCD dump: cannot write " + path);
+    if (std::fwrite(host.data(), sizeof(float), n, f) != n) {
+        std::fclose(f);
+        throw std::runtime_error("LoopCD dump: cannot write " + path);
+    }
+    std::fclose(f);
+}
+
+// LoopCD's logits and adaptive forms: the coda on the reference pass's state, before the real one reads the last
+// pass's, so that z_1 = LM head(coda(h_1)) costs one coda and no core pass.
+//
+// Cache safety: the reference writes keys and values at the call's own positions in the coda layers' slots, which are
+// exactly the rows the real coda writes next in the same call, so the caches end as they would have and none of them
+// is copied.  The convolutions append to their state instead, so the coda slots' past state is saved and put back;
+// the residual streams (r_ and the stream the coda's first layer mixes in) are saved and put back around the run.
+// step()'s per-sequence rows, a call that leaves state snapshots, the zha index (its leaves are in RAM) and a layer
+// split (the reference state is not carried) are left unguided with a note: their state is not one save's.
+void Inkling2::loopcd_reference_coda(int n) {
+    if (!loopcd_coda_on() || loopcd_ref_running_ || loopcd_ref_ == nullptr || loopcd_h1n_ == nullptr) return;
+    if (n_pass_ < 2 || loopcd_.ref_pass >= n_pass_ || n <= 0) return;
+    if (!logits_wanted()) return;   // a prompt's rows: no scores are read, so nothing to contrast
+    if (rows_of_) return loopcd_note("step()'s rows keep a sequence's state each");
+    if (snap_bits_ != 0) return loopcd_note("this call leaves state snapshots");
+    if (zha_on_) return loopcd_note("STRATA_INK_ZHA keeps the full layers' rows in RAM");
+    if (!opt_.layer_split.empty()) return loopcd_note("a layer split does not carry the reference state");
+    const int coda = n_layer_ - core_end_;
+    if (coda <= 0) return;
+    const int cblk = (core_end_ - 1) / blk_;
+    const size_t past = past_floats();
+    const cudaStream_t st = cs(st_);
+    copy_rows(r_, loopcd_last_, n);
+    copy_rows(bl_[cblk], loopcd_last_block_, n);
+    for (int j = 0; j < coda; ++j) {
+        const Slot& S = slots_[(size_t) slot_of(core_end_ + j, 0)];
+        ck(cudaMemcpyAsync(loopcd_conv_ + (size_t) j * past, S.past, past * sizeof(float),
+                           cudaMemcpyDeviceToDevice, st),
+           "LoopCD state");
+    }
+    attn_mixed_il_ = -1;
+    attn_mixed_pass_ = 0;
+    pending_aconv_ = {};
+    pending_fconv_ = {};
+    moe_left_ = false;
+    pass_ = 0;
+    copy_rows(loopcd_ref_, r_, n);           // the reference pass's output into the coda's stream
+    copy_rows(loopcd_ref_block_, bl_[cblk], n);
+    if (loopcd_.debug && !recording_) {      // z_1's coda reads the saved h_1: prove it, element for element
+        const size_t k = (size_t) n * n_embd_;
+        std::vector<float> got(k), want(k);
+        ck(cudaMemcpyAsync(got.data(), r_, k * sizeof(float), cudaMemcpyDeviceToHost, st), "LoopCD check");
+        ck(cudaMemcpyAsync(want.data(), loopcd_ref_, k * sizeof(float), cudaMemcpyDeviceToHost, st), "LoopCD check");
+        ck(cudaStreamSynchronize(st), "LoopCD check");
+        size_t bad = 0;
+        for (size_t i = 0; i < k; ++i) bad += got[i] != want[i];
+        std::fprintf(stderr, "strata-poly: LoopCD check: the coda's input is the saved h_1 (%zu of %zu differ)\n", bad, k);
+        if (bad != 0) throw std::runtime_error("LoopCD: the reference coda's input is not loopcd_ref_");
+        loopcd_dump("hr", loopcd_last_, k);   // the last pass's state, h_1, and the coda's input
+        loopcd_dump("h1", loopcd_ref_, k);
+        loopcd_dump("in", r_, k);
+        ++loopcd_dumps_;
+    }
+    loopcd_ref_running_ = true;
+    try {
+        for (int il = core_end_; il < n_layer_; ++il) layer(il, n);
+        output_rows(0, n, loopcd_h1n_);      // h_1 through the coda: its normed state
+    } catch (...) {
+        loopcd_ref_running_ = false;
+        throw;
+    }
+    loopcd_ref_running_ = false;
+    copy_rows(loopcd_last_, r_, n);          // the last pass's streams back
+    copy_rows(loopcd_last_block_, bl_[cblk], n);
+    for (int j = 0; j < coda; ++j) {
+        float* const dst = slots_[(size_t) slot_of(core_end_ + j, 0)].past;
+        ck(cudaMemcpyAsync(dst, loopcd_conv_ + (size_t) j * past, past * sizeof(float), cudaMemcpyDeviceToDevice, st),
+           "LoopCD state");
+    }
+    attn_mixed_il_ = -1;   // the real coda's first layer mixes the streams again: this r_ is news to it
+    attn_mixed_pass_ = 0;
+    pending_aconv_ = {};
+    pending_fconv_ = {};
+    moe_left_ = false;
+    pass_ = 0;
+    loopcd_rows_ = n;
+}
+
+// The blend, after finish_logits(): z' = z + w * (z - z_1).  h_first is the row of the call's normed state that
+// logits row 0 came from (eval()'s one row is the call's last).  A chunk of rows at a time: z_1 is one vocabulary's
+// scores on the card, not a call's.
+void Inkling2::loopcd_logits(float* logits, int rows, int h_first) {
+    if (!loopcd_coda_on() || loopcd_h1n_ == nullptr || logits == nullptr || rows <= 0) return;
+    if (h_first < 0 || loopcd_rows_ < h_first + rows) return;   // no reference coda for these rows: unguided
+    const int nv = n_vocab_;
+    const int chunk = std::max(1, std::min(loopcd_chunk_, rows));
+    for (int at = 0; at < rows; at += chunk) {
+        const int m = std::min(chunk, rows - at);
+        float* const z = logits + (size_t) at * nv;
+        lin(output_, loopcd_h1n_ + (size_t) (h_first + at) * n_embd_, loopcd_z1_, m);
+        finish_logits(loopcd_z1_, m);   // the same cap and mask as z, so the difference is a score's difference
+        if (loopcd_.mode == LoopCdOpts::Adaptive) {
+            loopcd_top2_w(z, nv, loopcd_.omega, loopcd_w_row_, m, st_);
+            loopcd_blend_rows(z, loopcd_z1_, nv, loopcd_w_row_, m, st_);
+        } else {
+            loopcd_blend(z, loopcd_z1_, m * nv, loopcd_.omega, st_);
+        }
+    }
 }
 
 // What llama.cpp's MoE graph does for this model: sigmoid gates, the n_used largest of gate + bias, and weights

@@ -81,6 +81,9 @@ protected:
     void save_run(int il, int64_t pos, uint8_t* dst) override;
     void output_rows(int first, int rows, float* h) override;
     void finish_logits(float* logits, int rows) override;
+    // LoopCD's logits form: z' = z + w * (z - z_1) right after finish_logits(), from the reference coda's normed
+    // state (loopcd_reference_coda()).  A no-op when the contrast is off or the call's rows were not computed.
+    void loopcd_logits(float* logits, int rows, int h_first) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void route_cached(const Layer& L, int il, const float* logits, int32_t token, int* ids, float* w,
                       float* tmp) override;
@@ -90,6 +93,7 @@ protected:
 
 private:
     static constexpr int kCtrl = 4;     ///< a looped layer's controllers: Q, K, V and the FFN
+    static constexpr int kLoopCdChunk = 8;   ///< logits/adaptive: rows of z_1 on the card at a time
     static constexpr int kBlocks = 4;   ///< the most residual streams before the current one
 
     /// A loop controller: [normed input | normed message] down to the gate's rank, and its gain and forget gates.
@@ -330,6 +334,18 @@ private:
     }
     void prompt_ends() override { if (zlend_) zha_narrow(); }
     void head_part(Layer& L, int il, int n, int part);
+    // LoopCD's logits and adaptive forms: the reference pass's state run through the coda before the real one, so
+    // that z_1 = LM head(coda(h_1)).  The KV rows it writes are the call's own, which the real coda writes again; the
+    // streams and the coda layers' convolution state are saved and put back (LOOPCD.md).
+    void loopcd_reference_coda(int n);
+    bool loopcd_coda_on() const {
+        return loopcd_.mode == LoopCdOpts::Logits || loopcd_.mode == LoopCdOpts::Adaptive;
+    }
+    void loopcd_note(const char* why);
+    // STRATA_LOOPCD_DUMP=<prefix> with STRATA_LOOPCD_DEBUG=1: the first guided call's vectors as raw floats, so the
+    // blend can be checked for bit-identity on a machine with no card (tools/loopcd_check.py).
+    void loopcd_dump(const char* name, const float* src, size_t n);
+    int loopcd_dumps_ = 0;   ///< guided calls the dump has seen (only the first is written)
     void* grab(const std::function<void()>& work);
     std::vector<void*> zgraph_;   ///< a full slot's two recorded parts of its head (an answer's token)
 
@@ -341,6 +357,18 @@ private:
     float *bank_ = nullptr, *bank_out_ = nullptr;
     LoopCdOpts loopcd_;         ///< LoopCD (off by default); the reference pass's state for the hidden contrast
     float* loopcd_ref_ = nullptr;   ///< allocated only when loopcd_.mode != Off, so the default scratch is unchanged
+    float* loopcd_ref_block_ = nullptr;   ///< the reference pass's bl_[(core_end_-1)/blk_] (its coda's 4th stream)
+    float* loopcd_last_ = nullptr;        ///< logits/adaptive: the last pass's state at the coda boundary
+    float* loopcd_last_block_ = nullptr;  ///< logits/adaptive: its bl_[(core_end_-1)/blk_]
+    float* loopcd_h1n_ = nullptr;         ///< logits/adaptive: the reference coda's normed output, the rows of a call
+    float* loopcd_z1_ = nullptr;          ///< logits/adaptive: one chunk of the reference pass's vocabulary scores
+    float* loopcd_w_row_ = nullptr;       ///< adaptive: the weight of each row of a chunk
+    float* loopcd_conv_ = nullptr;        ///< logits/adaptive: the coda layers' convolution state, saved
+    float* loopcd_check_ = nullptr;       ///< STRATA_LOOPCD_DEBUG: what a self-check compares against
+    int loopcd_rows_ = 0;                 ///< logits/adaptive: the rows loopcd_h1n_ holds for the call under way
+    bool loopcd_ref_running_ = false;     ///< the reference coda is under way (its layers must not recurse)
+    bool loopcd_no_logits_ = false;       ///< the call under way is not one that wants logits
+    int loopcd_chunk_ = 1;                ///< the rows of loopcd_z1_ (min(rows, 8))
     float* home_[kBlocks + 2] = {};   ///< bl_, bank_ and bank_out_ in the scratch, where carry_at(nullptr) puts them
     float* ds_home_ = nullptr;         ///< ds_tap_ in the scratch, likewise
     static constexpr int kDsTaps = 4;  ///< ds_tap_'s blocks of rows_ rows: three layer runs' inputs, the final state

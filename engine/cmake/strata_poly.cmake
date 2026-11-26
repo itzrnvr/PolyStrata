@@ -267,6 +267,18 @@ add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/expert
   target_link_libraries(poly_logits_dump PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
                                                 ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                 ${_strata_poly_driver} Threads::Threads)
+  # teacher-forced NLL / perplexity of a held-out token stream for LoopCD's four modes (engine/src/poly/LOOPCD.md);
+  # one process a mode, needs the model file, so it is run by hand: poly_loopcd_nll MODEL.gguf --ids @FILE
+  add_executable(poly_loopcd_nll src/poly/loopcd_nll.cpp src/poly/engine.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+                                  src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
+                                  src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/loopcd.cu src/poly/inkling2_zha.cu
+                                  src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
+                                  src/core/conversation_memory.cpp)
+  target_include_directories(poly_loopcd_nll PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                     ${_strata_gpu_include_directories})
+  target_link_libraries(poly_loopcd_nll PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+                                                ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
+                                                ${_strata_poly_driver} Threads::Threads)
   # a prompt batch's routing on the card against the hosts' routing; needs a card, so it is run by hand
   add_executable(poly_route_test src/poly/route_test.cu src/poly/kernels.cu)
   target_include_directories(poly_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

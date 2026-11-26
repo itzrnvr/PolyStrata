@@ -8,6 +8,7 @@
 #include "conversations.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
+#include "loopcd.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -2039,6 +2040,13 @@ void usage() {
                  "                         q5_0, q4_0 or iq4_nl) at load: fewer bytes a token, and the answers move\n"
                  "                         a little (default: the file's types; setup gives an 8 GB card q5_k); off\n"
                  "                         or none says the default (the last --attn-requant counts)\n"
+                 "  --loopcd MODE          Inkling 2's looped core: contrast the last pass of the core against\n"
+                 "                         an earlier one (LoopCD, LOOPCD.md): off (the default), hidden, logits or\n"
+                 "                         adaptive.  logits and adaptive run the coda once more on the earlier\n"
+                 "                         pass's state: slower a token, and the scores are sharpened\n"
+                 "  --loopcd-w W           the contrast's weight, finite 0..4 (default 0.5); 0 leaves the scores\n"
+                 "                         bit-identical; adaptive reads it as w_max\n"
+                 "  --loopcd-pass N        the pass contrasted against, 1-based (default 1, the core's first)\n"
                  "  --loop-bf16            Inkling 2: its loop controllers' matrices in BF16, not F32;\n"
                  "                         --no-loop-bf16 says the default (F32; the last one counts)\n"
                  "  --prompt-int8          Inkling 2 on an RTX 20 (Turing): its prompt products on the int8 tensor\n"
@@ -2113,6 +2121,7 @@ int main(int argc, char** argv) {
     Options o;
     CacheFlags cache;
     Sampling s;
+    strata::poly::LoopCdOpts loopcd_check;   // --loopcd's values, checked as they are parsed
     bool want_serve = false;
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
@@ -2183,6 +2192,14 @@ int main(int argc, char** argv) {
             std::string t = val(), low = t;
             for (char& c : low) c = (char) std::tolower((unsigned char) c);
             o.attn_requant = (low == "off" || low == "none") ? std::string() : t;
+        }
+        // LoopCD's three: checked here, so a bad value fails before a model is opened (LoopCdOpts in loopcd.hpp)
+        else if (a == "--loopcd" || a == "--loopcd-w" || a == "--loopcd-pass") {
+            const char* v = val();
+            if (!strata::poly::loopcd_cli(a.c_str(), v, loopcd_check)) throw std::runtime_error("bad LoopCD option");
+            if (a == "--loopcd") o.loopcd = v;
+            else if (a == "--loopcd-w") o.loopcd_w = (float) std::atof(v);
+            else o.loopcd_pass = std::atoi(v);
         }
         else if (a == "--loop-bf16") o.loop_bf16 = true;
         else if (a == "--no-loop-bf16") o.loop_bf16 = false;

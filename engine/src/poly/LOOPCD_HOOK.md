@@ -1,5 +1,11 @@
 # LoopCD integration note — where the hook goes in `inkling2.cpp`
 
+> **Superseded in part by [LOOPCD.md](LOOPCD.md).** §7 below says the adaptive form needs a second coda; it does not.
+> The reference coda runs on the *saved first-pass state* (`loopcd_ref_`), before the real coda, and the scores come
+> from that one extra coda plus the LM head — one coda a call, no core pass. LOOPCD.md has the implemented design,
+> the cache-safety argument and the commands.
+
+
 For `src/poly/loopcd.hpp` / `src/poly/loopcd.cu` (this directory). This note only *describes* the patch: nothing in
 `inkling2.cpp`, `inkling2.hpp`, `engine.cpp` or the cmake lists was edited.
 

@@ -1,0 +1,223 @@
+# LoopCD — contrastive decoding over the looped core's passes
+
+Status: implemented on branch `loopcd` (worktree `D:/PolyStrata-loopcd`), **compiled**, one short GPU sanity run
+(see §7). No quality numbers: nothing here was measured for quality. Everything below says what the code does.
+
+LoopCD contrasts the last pass of Inkling 2's looped core against an earlier pass. Three forms:
+
+| mode | formula | where | cost |
+| --- | --- | --- | --- |
+| `hidden` | `s' = s_R + w · (s_R − s_1)` | on the core's residual state, before the coda reads it | one elementwise launch |
+| `logits` | `z' = z_R + w · (z_R − z_1)` | on the vocabulary scores, after `finish_logits()` | one extra coda (6 layers) + LM head per call |
+| `adaptive` | `z' = z_R + w_t · (z_R − z_1)`, `w_t = w_max · (1 − (p1 − p2))` | same, per row | the same coda, plus a top-2 pass over the vocabulary |
+
+`s_R` / `z_R` are the last pass's state / scores; `s_1` is the state the reference pass (default: pass 1 of
+`n_pass_`, i.e. the core's **first** pass) left; `z_1 = LM head(coda(s_1))`; `p1`, `p2` are the two largest
+probabilities of the **unguided** `z_R`; `w_max` is `--loopcd-w` (default `0.5`).
+
+## 1. Which pass is saved, and where
+
+`Inkling2::head_part()`'s pass restart runs at the start of pass `p` (layer `core_start_`, `pass_ == p`). At that
+moment `r_` still holds the state pass `p − 1` left. The hook is
+
+```cpp
+if (loopcd_.mode != Off && pass_ == loopcd_.ref_pass && loopcd_.ref_pass < n_pass_) {
+    copy_rows(r_, loopcd_ref_, n);                                   // pass ref_pass − 1's output
+    if (loopcd_coda_on()) copy_rows(bl_[(core_end_ - 1) / blk_], loopcd_ref_block_, n);
+}
+```
+
+so `ref_pass = 1` snapshots **pass 0's output**, at the start of pass 1, before `bl_[core_block]` is restored into
+`r_`. **Checked by reading the code: the save is not off by one.** `loopcd_ref_block_` takes
+`bl_[(core_end_-1)/blk_]` (the coda's 4th stream, block 2) at the same instant — it is still the reference pass's,
+because that stream is written at layer 12, which runs later in every pass.
+
+The same read gives the *hidden* hook its input: at the coda's first layer `(il == core_end_, part & 1)`, before
+the attention mix reads `r_`:
+
+```cpp
+loopcd_hidden(r_, loopcd_ref_, n * n_embd_, loopcd_.omega, st_);
+```
+
+## 2. Logits mode: the reference coda
+
+`Inkling2::loopcd_reference_coda(n)` runs at the coda's first layer, **before** the real coda:
+
+1. save `r_` and `bl_[(core_end_-1)/blk_]` (the last pass's streams) to `loopcd_last_` / `loopcd_last_block_`;
+2. save the coda layers' convolution state (`Slot::past`, `past_floats()` each) to `loopcd_conv_`;
+3. put the reference pass's streams in: `r_ ← loopcd_ref_`, `bl_[…] ← loopcd_ref_block_`, `pass_ = 0`,
+   `attn_mixed_il_ = -1` (the fused mix of the previous tail must be recomputed for this state);
+4. run the coda layers `core_end_ … n_layer_-1` through the engine's own `Engine::layer()`, then
+   `output_rows(0, n, loopcd_h1n_)` — `h_1` through the coda, normed;
+5. put the last pass's streams and the convolution state back, clear the pending-convolution bookkeeping.
+
+**Cache safety.** The reference writes keys and values at *the call's own positions* in the coda layers' slots —
+exactly the rows the real coda writes next, in the same call. The real coda therefore overwrites every row the
+reference wrote, and the caches end bit-identical to a run without LoopCD; no cache bytes are copied (which matters:
+a full-context copy of six layers is hundreds of MB). What is *not* an overwrite is the convolution state, which
+appends per call; it is saved and restored byte for byte, and so are the residual streams. Rows *older* than the
+call are the last pass's coda rows, so `z_1` is exact only where the coda's own history is; that is the same
+approximation any single-pass contrast makes and it does not touch the main path.
+
+Refused, with one line on stderr (`LoopCD … leaves this call unguided`), when the state cannot be saved this way:
+
+* a call that does not compute logits (a prompt read) — nothing to contrast, and no coda is wasted on it;
+* `step()`'s per-sequence rows (`rows_of_`), which keep a convolution state a sequence;
+* a call that leaves state snapshots (`snap_bits_`, a timed/recorded window);
+* `STRATA_INK_ZHA` (its full layers keep 4-bit leaves in RAM), refused at load;
+* `--layer-split` (the reference state is not a carried row).
+
+## 3. The blend
+
+`Inkling2::loopcd_logits(logits, rows, h_first)` is called right after `finish_logits()` at the three places the
+engine projects scores — `eval()`'s tail, `step()`'s rows and `window()` — with `h_first` the row of the call's
+normed state that logits row 0 came from (`eval()`'s single row is the call's last). It:
+
+* runs `lin(output_, loopcd_h1n_ + h_first · n_embd, loopcd_z1_, m)` a chunk of rows at a time
+  (`kLoopCdChunk = 8`, so `z_1` is one vocabulary of scores on the card, not a call's worth);
+* applies `finish_logits()` to `z_1` too — the same soft cap and the same masked-out tail — so the difference is a
+  difference of scores;
+* `logits`: `loopcd_blend()` (`z += w·(z − z1)`); `adaptive`: `loopcd_top2_w()` then `loopcd_blend_rows()`
+  (`z += w_t·(z − z1)`), all on the card, no host read, so a recorded tail graph stays graph-safe.
+
+`loopcd_rows_` is cleared in `reset_call()`, so a call whose reference coda was refused cannot blend a stale `z_1`.
+
+**No recorded launches.** The reference coda runs *between* the engine's layer calls, inside the layer loop, so a
+per-layer recorded graph would be a capture inside a capture: CUDA refuses it ("operation not permitted on an event
+last recorded in a capturing stream", seen on the first run). `logits` and `adaptive` therefore turn `opt_.graphs`
+off at load and say so:
+
+```
+strata-poly: LoopCD logits: recorded launches are off (the reference coda runs between the layers)
+```
+
+`hidden` keeps the graphs: its hook is a single launch inside the coda's first layer, which is recorded with it.
+A consequence of recorded launches: the `STRATA_LOOPCD_DEBUG` checks and the dumps only run where a layer runs
+unrecorded, so **use `--no-graphs` with them** (as §8 does).
+
+Costs (one token, Inkling 2 Mini): `hidden` is one launch over 2048 floats and one extra buffer (8 KiB a token
+row). `logits` / `adaptive` add one coda — 6 of 24 layers, no extra core pass — plus the LM head (200,058 rows) and,
+for `adaptive`, two more passes over the vocabulary. Expect the decode step to grow by roughly the coda's share of
+the layer work; **not measured**.
+
+## 4. Switches
+
+```
+--loopcd off|hidden|logits|adaptive     (default off)
+--loopcd-w W                            w, or adaptive's w_max; 0 <= W <= 4 (default 0.5)
+--loopcd-pass N                         the reference pass, 1-based (default 1)
+```
+
+`STRATA_LOOPCD`, `STRATA_LOOPCD_W`, `STRATA_LOOPCD_PASS`, `STRATA_LOOPCD_DEBUG=1` still work; the command line
+wins. The values are parsed where `--kv`/`--attn-requant` are (`main.cpp`), a bad one throws before a model loads.
+`STRATA_LOOPCD_DEBUG=1` turns on the two self-checks (they read the card back; use `--no-graphs`):
+
+* `hidden`: after the extrapolation, every element of `r_` must equal `r + w·(r − h_1)` **bit for bit**
+  (`fmaf(w, r − h1, r)`), else the run throws;
+* `logits` / `adaptive`: right before the reference coda, `r_` is read back and compared element for element with
+  `loopcd_ref_` — the coda's input *is* the saved `h_1`, else the run throws.
+
+## 5. Bit-identity when off
+
+* `off` (default): no buffer is allocated (`assign_scratch()` gates every new buffer), no hook copies, no launch.
+* `w = 0`: `loopcd_hidden()` / `loopcd_blend()` return before launching, and the blend rows kernel leaves a row whose
+  weight is 0 alone. `z'` is `z_R` bit for bit.
+* `logits`/`adaptive` with `w = 0` still run the reference coda (the coda is not skipped: it would need the same
+  branch inside the layer loop) — the scores are identical, the run is slower. Use `--loopcd off` when comparing.
+* Elements whose difference is not finite (a masked-out score) are left unchanged: `-inf − (-inf)` would be NaN.
+
+## 6. The NLL harness
+
+`poly_loopcd_nll` (tool, `engine/src/poly/loopcd_nll.cpp`) scores a held-out token stream, teacher-forced, one
+`eval(1, want_logits)` a token:
+
+```
+poly_loopcd_nll MODEL.gguf --ids @heldout.ids --loopcd off      --json
+poly_loopcd_nll MODEL.gguf --ids @heldout.ids --loopcd hidden   --loopcd-w 0.5 --json
+poly_loopcd_nll MODEL.gguf --ids @heldout.ids --loopcd logits   --loopcd-w 0.5 --json
+poly_loopcd_nll MODEL.gguf --ids @heldout.ids --loopcd adaptive --loopcd-w 0.5 --json
+```
+
+`--skip N` feeds a prompt without scoring it, `--max-tokens N` bounds the work, `--report-every N` prints the running
+mean. The ids are the held-out text tokenized once (the repo's CLI takes ids, as `poly_logits_dump` does); every mode
+must read the same file.
+
+## 7. Determinism: read this before comparing two runs
+
+Cross-process comparison of greedy answers is only valid with the expert split held still. The engine documents it
+(`engine.cpp`: "The split between the card's experts and the CPU's decides a layer's sums to the last bit"); the
+switches the regression tests use are
+
+```
+set STRATA_FREEZE_EXPERTS=1
+set STRATA_GPU_EXPERTS=1572        # a fixed cache size: the *set* cached at load is timing-dependent otherwise
+--expert-swaps 0
+```
+
+Without them the same command gives different ids: the first matrix run here had 1578 cached experts in one run and
+1572 in the next, and its `off` and `hidden --loopcd-w 0` runs diverged at token 6. That is the split, not the blend:
+at `w = 0` `loopcd_hidden()` returns before launching, so no bit can change. With the three switches above, `off`
+twice gave identical ids (see §9).
+
+## 8. What was and was not verified
+
+* Compiles: `cmake --build … --target strata-poly` exit 0 (Ninja, Release, sm_86, CUDA 12.8) at commit time.
+* GPU sanity, 1K context, 64 ids a prompt, 64 generated tokens, temperature 0, one process a mode:
+  * without a pinned expert cache the runs differ (`off` vs `off` too): the split, §7. The first matrix's `off` and
+    `hidden --loopcd-w 0` diverged at token 6, `hidden 0.4` matched `off` for 10 tokens: not the blend.
+  * `logits` / `adaptive` crashed with "operation not permitted on an event last recorded in a capturing stream"
+    when graphs were on. **Fixed**: graphs are off for those two modes (§3).
+  * with `STRATA_FREEZE_EXPERTS=1 STRATA_GPU_EXPERTS=1572 --expert-swaps 0 --no-graphs`, `off` twice gave the same
+    ids, and `hidden --loopcd-w 0` the same ids as `off`; `hidden --loopcd-w 0.4` differed (results in the report).
+  * `logits` / `adaptive` ran a full 64-token answer after the fix, one reference coda a token, with the KV check
+    "the coda's input is the saved h_1 (0 of 2304 differ)" on every token — the caches still answered after it.
+* The element checks (`tools/loopcd_check.py`, §9) on the dumps: results in the report.
+* **Not verified**: quality (no NLL run was made), the 32K/250K paths, `--layer-split`, `STRATA_INK_ZHA` (refused),
+  `step()`'s batched rows (left unguided on purpose), and the single-graph "whole step" replay path.
+* Expected, not measured: `logits`/`adaptive` cost one coda a step, and with graphs off their decode is slower than
+  the rest of the engine's; `hidden` costs one launch.
+
+## 9. Exact commands for the GPU owner
+
+```bash
+# build (isolated worktree, its own build dir)
+cmake -S D:/PolyStrata-loopcd/engine -B D:/PolyStrata-loopcd/build-loopcd -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_ENABLE_HIP=OFF -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build D:/PolyStrata-loopcd/build-loopcd --target strata-poly poly_loopcd_nll -j 4
+
+# sanity (1K context, 16 tokens, temp 0; repeat with off/hidden/logits/adaptive)
+D:/PolyStrata-loopcd/build-loopcd/strata-poly.exe --model MODEL.gguf --max-context 1024 \
+    --tokens 1,2,3,4 --max-new 16 --temperature 0 --loopcd off
+# ... --loopcd hidden | logits | adaptive, and --loopcd-w 0 for the bit-identity check
+
+# quality (one process a mode; same ids every time)
+python terminal/tools/...  # the held-out text -> heldout.ids (a token-id list, `1,2,3` or @file)
+poly_loopcd_nll MODEL.gguf --ids @heldout.ids --max-context 4096 --loopcd off      --json
+poly_loopcd_nll MODEL.gguf --ids @heldout.ids --max-context 4096 --loopcd hidden   --json
+poly_loopcd_nll MODEL.gguf --ids @heldout.ids --max-context 4096 --loopcd logits   --json
+poly_loopcd_nll MODEL.gguf --ids @heldout.ids --max-context 4096 --loopcd adaptive --json
+```
+
+The element check, in hidden mode, off the card (`--no-graphs`: a recorded layer never runs the hook again):
+
+```
+set STRATA_LOOPCD_DEBUG=1
+set STRATA_LOOPCD_DUMP=D:\PolyStrata-loopcd\dump-h0
+strata-poly.exe --model MODEL.gguf --max-context 1024 --tokens 100,101,... --max-new 1 --temperature 0 \
+    --loopcd hidden --loopcd-w 0 --no-graphs
+python tools/loopcd_check.py --mode hidden --w 0 --prefix D:/PolyStrata-loopcd/dump-h0
+# D:\\...\\dump-h0.{hr,h1,in}.f32; expects "in == hr" for every element
+
+set STRATA_LOOPCD_DUMP=D:\PolyStrata-loopcd\dump-h4
+strata-poly.exe ... --loopcd hidden --loopcd-w 0.4 --no-graphs
+python tools/loopcd_check.py --mode hidden --w 0.4 --prefix D:/PolyStrata-loopcd/dump-h4
+# expects in == fma(w, hr - h1, hr) to the last bit, a worst |diff| of 0, and h_1 != h_R
+```
+
+The self-checks, once, before any quality run:
+
+```
+set STRATA_LOOPCD_DEBUG=1
+poly_loopcd_nll MODEL.gguf --ids @heldout.ids --max-tokens 32 --loopcd hidden --no-graphs --json
+poly_loopcd_nll MODEL.gguf --ids @heldout.ids --max-tokens 32 --loopcd logits --no-graphs --json
+```
