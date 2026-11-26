@@ -213,7 +213,39 @@ the reference coda had written over their rows.
 * Expected, not measured: `logits`/`adaptive` cost one coda a step, and with graphs off their decode is slower than
   the rest of the engine's; `hidden` costs one launch.
 
-## 10. Measured: the same-ids table, and 2 passes
+## 10. Measured on real prose: the deciding table
+
+Fixed set `D:/PolyStrata/terminal/fixed_set.json` (sha256 `92c8b65d…10e3f`), items **w00–w07** (4096-token prompts,
+128-token continuations that are the document's next real tokens, never generated), 1024 scored tokens an arm, same
+ids in every arm, pin `STRATA_GPU_EXPERTS=1200` + `STRATA_FREEZE_EXPERTS=1`, `--expert-swaps 0`, temperature 0.
+Inkling 2 Mini (IQ2_M), RTX 3070 Ti Laptop 8 GB.
+
+| arm | mean cont NLL | ppl | Δ NLL vs off (paired) | SE | % | decode tok/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| off (3 passes) | 1.245707 | 3.4754 | — | — | — | 35.32 |
+| hidden w=0.4 | 1.270819 | 3.5638 | +0.025112 | 0.009246 | **+2.02%** | 34.17 |
+| passes=2, off | 2.231660 | 9.3153 | +0.985952 | 0.062860 | **+79.15%** | 45.82 |
+| passes=2, hidden w=0.4 | 2.295505 | 9.9294 | +1.049797 | 0.076640 | **+84.27%** | 47.86 |
+
+`passes=2 hidden` against `passes=2 off`: +0.063845 (SE 0.028542), i.e. hidden **does not recover** what two passes
+lose — at two passes it costs a little more. Two `off` runs in separate processes gave per-item NLLs equal to four
+decimals (w00 1.714363 both times), so the 0.35%-scale noise floor and the 79% gap are not sampling.
+
+**What the eval says, plainly.** `hidden` costs about 2% NLL at three passes for no measured gain; `logits` costs
+64% NLL and 24% decode on the friendly same-ids text, `adaptive` 33%; and the paper's half-depth lever costs 45–79%
+on real prose on *this* model, so it needs training or distillation before it is usable — it is not a free 1.35x.
+On the earlier same-ids text (the model's own loop) the ordering was the same, and 2 passes cost 348% there.
+LoopCD is implemented, flag-gated, default off, element-verified and benchable; it is not a quality win on this
+model as it stands.
+
+The per-item numbers (`--items 8`): off 1.7144 1.6386 0.2536 1.0885 1.1680 1.3003 1.5466 1.2556; hidden 1.7491
+1.6471 0.2600 1.1103 1.2268 1.2928 1.6128 1.2676; p2off 2.4926 2.4982 1.1648 2.4199 2.2266 2.3412 2.3846 2.3254;
+p2hidden 2.5179 2.4817 1.2985 2.4811 2.3243 2.3276 2.3932 2.5397.
+
+The 16K items and logits/adaptive on real prose were left out on purpose: context length is not what LoopCD touches
+(K8V4 takes those), and the two modes already lose on the friendly text.
+
+## 11. The same-ids table (a first pass, for ordering only)
 
 One reference sequence: 64-id prompt, 128 greedy ids from `off`, then every arm scored **the same 128 ids** with
 `--score-ids` (one `set D=` line in the batch, eight uses — the arms cannot have seen different text). Pin
@@ -254,7 +286,7 @@ One item an arm is one prompt read (4096 tokens at the pinned split, ~80 s) plus
 arms x 26 items x 2 runs is about 7 hours on this box: run it when the card is otherwise idle, or `--items 6` for a
 paired subset in about 2 hours.
 
-## 11. Exact commands for the GPU owner
+## 12. Exact commands for the GPU owner
 
 ```bash
 # build (isolated worktree, its own build dir)

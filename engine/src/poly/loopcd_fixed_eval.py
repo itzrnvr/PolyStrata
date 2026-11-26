@@ -37,6 +37,7 @@ ARMS = [
     ("p2hidden0.4", ["--passes", "2", "--loopcd", "hidden", "--loopcd-w", "0.4"]),
 ]
 
+GEN = re.compile(r"generated (\d+) tokens ([0-9.]+) tok/s")
 SCORE = re.compile(r"score: (\d+) ids, mean NLL ([0-9.]+) nats, perplexity ([0-9.]+)")
 
 
@@ -52,6 +53,53 @@ def load_set(path):
             sys.exit(f"item {it.get('id')}: no prompt or cont")
         out.append({"id": it.get("id", str(len(out))), "prompt": prompt, "cont": cont})
     return out
+
+
+def engines_running():
+    """The strata-poly processes alive now: the GPU lock is the only thing keeping sessions off the card, so this
+    runner starts one engine at a time and refuses to start beside another (the watchdog counts them)."""
+    try:
+        if os.name == "nt":
+            p = subprocess.run(["tasklist", "/FI", "IMAGENAME eq strata-poly.exe", "/NH"],
+                               capture_output=True, text=True, timeout=60)
+            return [l for l in (p.stdout or "").splitlines() if "strata-poly.exe" in l]
+        p = subprocess.run(["pgrep", "-af", "strata-poly"], capture_output=True, text=True, timeout=60)
+        return [l for l in (p.stdout or "").splitlines() if l.strip()]
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+def wait_no_engine(seconds=20.0):
+    """The engine is a child of subprocess.run(), which has waited for it; this only makes sure nothing lingers
+    (a shim, a second launch) before the next one starts or the lock is released."""
+    deadline = None
+    import time
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        left = engines_running()
+        if not left:
+            return
+        time.sleep(0.5)
+    sys.exit(f"an engine is still alive after {seconds:.0f} s: {left}")
+
+
+def check_exe(exe):
+    """The binary must be the build this script was written for: --help has to name every flag the run uses.
+
+    A stale exe is how a long run silently degrades (an unknown option, or old behaviour under the same name).
+    Refuse to start instead: --help has to name every engine flag this script passes.
+    """
+    try:
+        p = subprocess.run([exe, "--help"], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as x:
+        sys.exit(f"--exe {exe}: cannot run it ({x})")
+    text = (p.stdout or "") + (p.stderr or "")
+    # the engine's flags only: --max-prompt is this script's own and never appears in the engine's --help
+    need = ["--score-ids", "--loopcd", "--passes"]
+    missing = [f for f in need if f not in text]
+    if missing:
+        sys.exit(f"--exe {exe} does not know {', '.join(missing)}: it is not the build this runner needs "
+                 f"(rebuild, then rerun)")
 
 
 def ids_arg(ids):
@@ -92,6 +140,8 @@ def main():
     ap.add_argument("--max-context", type=int, default=0, help="default: the longest prompt + 128")
     ap.add_argument("--timeout", type=int, default=3600)
     ap.add_argument("--json", help="write the table here as JSON")
+    ap.add_argument("--gen", type=int, default=0, metavar="N",
+                    help="after the scoring, decode N tokens greedily from the first item's prompt and print tok/s")
     ap.add_argument("--dry-run", action="store_true", help="print the commands, start nothing")
     a = ap.parse_args()
 
@@ -106,6 +156,12 @@ def main():
     arms = ARMS if a.all else [(n, o) for n, o in ARMS if n == a.arm]
     if not arms:
         sys.exit(f"--arm is one of {', '.join(n for n, _ in ARMS)} or --all")
+    if a.dry_run is False:
+        live = engines_running()
+        if live:
+            sys.exit(f"strata-poly is already running ({len(live)}): start no second engine beside it\n" +
+                     "\n".join(live))
+    check_exe(a.exe)
     env = dict(os.environ, STRATA_GPU_EXPERTS="1200", STRATA_FREEZE_EXPERTS="1")
     if a.dry_run:
         for name, opts in arms:
@@ -123,6 +179,7 @@ def main():
             vals = []
             for r in range(a.runs):
                 mean, n, err = run_item(a.exe, a.model, it, opts, ctx, a.timeout)
+                wait_no_engine()
                 vals.append(mean)
                 if r == 0:
                     passes = passes_of(err)
@@ -142,6 +199,20 @@ def main():
             row["delta"] = statistics.fmean(d)
             row["se"] = (statistics.stdev(d) / math.sqrt(len(d))) if len(d) > 1 else float("nan")
         rows.append(row)
+    if a.gen > 0:
+        it = items[0]
+        print()
+        for name, opts in arms:
+            cmd = [a.exe, "--model", a.model, "--max-context", str(ctx), "--tokens", ids_arg(it["prompt"]),
+                   "--max-new", str(a.gen), "--temperature", "0", "--expert-swaps", "0"] + opts
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout)
+            m = GEN.search(p.stderr or "")
+            rate = float(m.group(2)) if m else float("nan")
+            for r in rows:
+                if r["arm"] == name:
+                    r["decode_tok_s"] = rate
+            print(f"  {name}: decode {rate:.2f} tok/s ({a.gen} tokens, item {it['id']}, exit {p.returncode})",
+                  flush=True)
     w = max(len(r["arm"]) for r in rows)
     print(f"\n{'arm':<{w}}  {'mean NLL':>10}  {'ppl':>9}  {'dNLL vs off':>12}  {'SE':>8}  {'%':>7}")
     for r in rows:
