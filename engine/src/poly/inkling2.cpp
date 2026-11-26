@@ -650,6 +650,7 @@ void Inkling2::df2_guess(int32_t token) {
     std::string err;
     if (!df2_->draft(df2_taps_, df2_n_new_, df2_pos0_, token, df2_drafts_, df2_probs_, err))
         throw std::runtime_error("DFlash2 draft: " + err);
+    ink::zha_debug_sync(st_, "df2_draft", pos_, df2_n_new_, 0, 0);
     const int nd = nb - 1;
     for (int i = 0; i < nd; ++i) { h_block_[i].token = df2_drafts_[i]; h_block_[i].prob = df2_probs_[i]; }
     block_n_ = nd;
@@ -1143,7 +1144,7 @@ void Inkling2::assign_scratch() {
     }
     if (df2_pack_) {
         const size_t E = (size_t) n_embd_;
-        if (!ds_tap_) ds_tap_ = ds_home_ = fbuf(kDsTaps * n * E);
+        ds_tap_ = ds_home_ = fbuf(kDsTaps * n * E);   // every layout swap re-points it (the prompt's batch is lent)
         df2_taps_ = fbuf((size_t) buf_rows_ * 4 * E);
         if (!df2_ && scratch_) df2_load();
     }
@@ -1690,6 +1691,7 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
         const int visit = visit_of(il, pass_of(il));
         for (int k = 0; k < 3; ++k)
             if (visit == ds_visit_[k]) copy_rows(r_, ds_tap_ + (size_t) k * buf_rows_ * n_embd_, n);
+        if (!recording_) ink::zha_debug_sync(st_, "df2_tapcap", pos_, n, 0, 0);
     }
     Slot& S = slots_[(size_t) slot_of(il, pass_of(il))];
     const size_t ne = (size_t) n * n_embd_;
@@ -1936,8 +1938,10 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
         c.kvq8 = kvq8_;
         c.kvv4 = kvv4_;
         c.kvv4 = kvv4_;
+        ink::zha_debug_sync(st_, "qkv_gemm", pos_, n, 0, 0);
         ink_qkv_win(c, n, snap_bits_ ? snap_of(past_k(S)) : nullptr, snap_bits_ ? snap_of(past_v(S)) : nullptr, rec_n_,
                     snap_bits_, st_);
+        ink::zha_debug_sync(st_, "qkv_win", pos_, n, 0, 0);
     } else {
         if (n <= kConvFew) {   // a window's K and V convolutions in one launch
             InkConv ck, cv;
@@ -1945,6 +1949,7 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
             cv.x = vraw_, cv.state = past_v(S), cv.w = fp(B.v_conv), cv.dyn = vd, cv.out = v_;
             if (snap_bits_) ck.snap = snap_of(past_k(S)), cv.snap = snap_of(past_v(S));
             ink_conv_few(ck, cv, kv, n_kv_, taps_, n, st_, rec_n_, snap_bits_);
+            ink::zha_debug_sync(st_, "conv_few", pos_, n, 0, 0);
         } else {
             ink_conv(kraw_, past_k(S), fp(B.k_conv), kd, k_, kv, n_kv_, taps_, n, st_, snap_of(past_k(S)), rec_n_,
                      snap_bits_);
@@ -2269,6 +2274,7 @@ void Inkling2::layer_tail(Layer&, int il, int n) {
     if (df2_pack_ && il == n_layer_ - 1) {
         output_rows(0, n, ds_tap_ + 3 * (size_t) buf_rows_ * n_embd_);   // tap 4: the post-output_norm state (graph-safe)
         df2_n_new_ = n; df2_pos0_ = pos_ - n;
+        if (!recording_) ink::zha_debug_sync(st_, "df2_tap4", pos_, n, 0, 0);
         if (df2_ && !recording_) {   // a prompt batch is not graph-captured: feed the drafter's ring here; decode feeds in df2_guess
             df2_assemble(n);
             std::string err;
@@ -2278,6 +2284,7 @@ void Inkling2::layer_tail(Layer&, int il, int n) {
                 if (!df2_->context(df2_taps_ + (size_t) off * E4, cn, pos_ - n + off, err))
                     throw std::runtime_error("DFlash2 context: " + err);
             }
+            if (!recording_) ink::zha_debug_sync(st_, "df2_ctx", pos_, n, 0, 0);
         }
     }
 }
@@ -2557,7 +2564,7 @@ void Inkling2::carry_at(float* at) {
     for (int i = 0; i < kBlocks; ++i) bl_[i] = place(i);
     bank_ = place(kBlocks);
     bank_out_ = place(kBlocks + 1);
-    if (ds_file_) ds_tap_ = at ? at + (size_t) (kBlocks + 2) * rows_ * n_embd_ : ds_home_;
+    if (ds_file_ || df2_pack_) ds_tap_ = at ? at + (size_t) (kBlocks + 2) * rows_ * n_embd_ : ds_home_;
 }
 
 void Inkling2::save_layer(int il, int64_t pos, uint8_t* dst) { save_slots(il, -1, pos, dst); }
@@ -3006,6 +3013,7 @@ void Inkling2::zha_narrow() {
 // A full layer's call under the index: its rows' keys and values (k_, v_) into the leaves and the ring, the chunks
 // they complete summarized, the attention into att_ (before the output gate).
 void Inkling2::zha_attention(int il, int n) {
+    ink::zha_debug_sync(st_, "zha_enter", pos_, n, 0, 0);
     const Block& B = blocks_[(size_t) il];
     ZSlot& S = zs_[(size_t) slot_of(il, pass_of(il))];
     const int hk = n_kv_ * head_dim_, C = zha_.C;
