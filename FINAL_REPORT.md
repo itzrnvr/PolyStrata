@@ -35,15 +35,33 @@ prefix-sum cap in all five selection kernels (`56b7923`). **Verified: 249,626 to
 (~4.7 ms/100)**. The card holds ~1566/3072 experts at 31K. 100 tok/s by cache size alone needs ~600
 more experts (~1.9 GB) the card lacks. This caps every KV/speculation gain.
 
-## 3. K8V4 (off by default) — modest real win
-Per-32-block V scales (576 B/row, 47% under q8). Frozen tail-skip-0 A/B at 31K: q8_0 1566 experts
-27.65 decode median; K8V4 1598 experts 29.8 → **+8% decode, +5–9% prefill, +32 experts** (= 1.5 ms =
-+5% at the slope, matches). tail-skip-4 prefill **+16%**. VRAM saving ~98 MiB at fixed N. Greedy text
-differs (lossy 4-bit V over 31K history — expected, q4_0 V behaves the same). **46.2 withdrawn.**
-**NLL gate PASSED** (`--score-set`, fixed human-text set, 3328 tokens, frozen 1200): q8 mean NLL 1.29000
-(ppl 3.6328), k4 1.29260 (ppl 3.6423); **paired delta +0.00260 ± 0.00475 SE = +0.20%**, within the
-q8a↔q8b run-to-run spread → quality cost is noise. Quality-safe; flag stays off by default (opt-in).
+## 3. K8V4 (off by default) — NULL at 31K, value at 250K
+Per-32-block V scales (576 B/row, 47% under q8). **Natural-cache A/B (numbers of record, build 1a6592f):**
+q8_0 1557 experts 41.00 decode median (96.3% from VRAM); K8V4 1588 experts 40.24 (96.8%) → **−1.9%
+decode, prefill flat, +31 experts**. K8V4 buys experts but not 31K speed. Its case is the **250K path**
+where KV bytes dominate. The earlier "+8% decode / +16% prefill" was the pinned config (GPU_EXPERTS=1200
+capping the cache at 3.6 GiB) and does not survive the natural cache. NLL quality cost ~+0.2% (small).
 See K8V4_BENCH.md.
+
+## 3b. Tail-skip ladder — skip 6 dominates skip 4 (exact NLL, RAM-matched)
+Speed natural cache, NLL frozen score8 (byte-identical pairs), RAM line identical, fnv 4f414047e44630f1:
+| skip | decode tok/s | Δspeed | NLL | ΔNLL |
+|---|---|---|---|---|
+| 0 | 37.45 | +0.0% | 1.264432 | +0.000% |
+| 4 (default) | 40.83 | +9.0% | 1.285669 | +1.680% |
+| 5 | 42.84 | +14.4% | 1.280753 | +1.291% |
+| 6 | 41.08 | +9.7% | 1.265952 | +0.120% |
+| 7 | 39.71 | +6.0% | 1.258387 | −0.478% |
+skip 8/12 are no-ops (expert_used_count=8). **skip 6** matches/exceeds skip 4 speed at ~1/14 the NLL cost
+(recommended default); **skip 5** is the speed pick. Non-monotonic speed (peaks at 5) and skip 7's negative
+ΔNLL are flagged. See TAILSKIP_BENCH.md.
+
+## 3c. Baseline of record + determinism
+~41 tok/s generated at 31K, natural cache (1557 experts / 4.6 GiB, 96.3% from VRAM). The 29–30 tok/s
+figures were the count pin leaving ~1 GiB idle, not a code regression. Reproducibility comes from
+STRATA_PROFILE_SAVE (side path) alone — the set fnv is stable at natural size; no pin needed. With the
+RAM line held equal, NLL is byte-identical run-to-run (the earlier "noise floor / 2× rule" is withdrawn;
+the a1/a2 spread was the RAM-policy axis). The pin+freeze is kept for parity/NLL only.
 
 ## 4. DFlash2 (off by default) — pays at window 8
 Block-8 pack (7 drafts max; loader now validates). Median-vs-median, frozen tail-skip-0: window 8
