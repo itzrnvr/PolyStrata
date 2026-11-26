@@ -172,10 +172,13 @@ private:
     void copy_rows(const float* from, float* to, int n);
     void tail_rows(int il, int n);
     /// The application of layer il in pass `pass`, in the order a token runs them.
-    int visit_of(int il, int pass) const {
+    int visit_of(int il, int pass) const { return visit_with(il, pass, n_pass_); }
+    /// The same for a file that lists `passes` applications (an Unsloth file's metadata is per application, and a
+    /// --passes run is not the file's count).
+    int visit_with(int il, int pass, int passes) const {
         const int core = core_end_ - core_start_;
         return il < core_start_ ? il : il < core_end_ ? core_start_ + pass * core + il - core_start_
-                                                       : il + (n_pass_ - 1) * core;
+                                                       : il + (passes - 1) * core;
     }
     Dev msg_query(int il);
     void ds_open();
@@ -193,6 +196,7 @@ private:
     int n_head_ = 0, n_kv_ = 0, head_dim_ = 0, n_rel_ = 0, taps_ = 0, blk_ = 0;
     int window_ = 0, ring_ = 0, keep_ = 0;
     int core_start_ = 0, core_end_ = 0, n_pass_ = 1, rank_ = 0;
+    int file_passes_ = 1;   ///< the file's loop.count: the applications its metadata lists; n_pass_ is what runs
     int n_unpadded_ = 0;
     float qk_clip_ = 0, rel_clip_ = 0, log_alpha_ = 0, log_floor_ = 1, softcap_ = 0;
     float w_scale_ = 0;

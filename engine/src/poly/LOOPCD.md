@@ -142,6 +142,17 @@ poly_loopcd_nll MODEL.gguf --ids @heldout.ids --loopcd adaptive --loopcd-w 0.5 -
 mean. The ids are the held-out text tokenized once (the repo's CLI takes ids, as `poly_logits_dump` does); every mode
 must read the same file.
 
+In the engine itself, `strata-poly --tokens <prompt> --score-ids <ids>` runs the prompt and teacher-forces the ids,
+printing the mean NLL and the perplexity — one process a mode, the same ids every time:
+
+```
+strata-poly --model MODEL.gguf --max-context 4096 --tokens 100,101,... \
+    --score-ids 68014,52,10,17,... --loopcd off
+```
+
+which prints `score: N ids, mean NLL …, perplexity …`. It has no tokenizer, so the ids are the text tokenized
+elsewhere; ids-only is the honest description of what it measures.
+
 ## 7. Determinism: read this before comparing two runs
 
 Cross-process comparison of greedy answers is only valid with the expert split held still. The engine documents it
@@ -159,7 +170,31 @@ Without them the same command gives different ids: the first matrix run here had
 at `w = 0` `loopcd_hidden()` returns before launching, so no bit can change. With the three switches above, `off`
 twice gave identical ids (see §9).
 
-## 8. What was and was not verified
+## 8. The element checks, as run
+
+`STRATA_LOOPCD_DEBUG=1 STRATA_LOOPCD_DUMP=<prefix> --no-graphs`, 64-id prompt, Inkling 2 Mini, `--expert-swaps 0`:
+
+| dump | check | result |
+| --- | --- | --- |
+| `hidden --loopcd-w 0` | `in` vs `h_R`, 145,152 float values | **0 differ, worst 0.000e+000** (bit-identical to no blend) |
+| `hidden --loopcd-w 0.4` | `in` vs `h_R + 0.4·(h_R − h_1)` | 20,531 differ, worst 1.526e-05 — **1.9e-7 relative** (`max |h_R|` 79.55) |
+| `logits --loopcd-w 0.4` | `in` vs the saved `h_1`, 2,304 values | 0 differ |
+
+The 20,531 differences at `w = 0.4` are float rounding, not a failure: the kernel computes one fused
+`fmaf(w, s − b, s)` — the product and the sum rounded once — while a host recompute (Python, or a spreadsheet)
+rounds the product and then the sum. A difference of one unit in the last place is the expected result, and 1.9e-7
+relative is that unit for values of this size. `tools/loopcd_check.py` reproduces the fused form with
+`math.fma` and the weight *as a float* (`0.4f = 0.4000000059604645`, not 0.4), and then reports 0 differences for
+both of the numbers above.
+
+`h_R` and `h_1` are bit-identical between the `w = 0` and `w = 0.4` runs (0 of 145,152 differ in each): the
+reference pass's capture is deterministic, and **only the blend moves the state**.
+
+The logits and adaptive runs print `LoopCD check: the coda's input is the saved h_1 (0 of 2304 differ)` on every
+token (2,304 = one row of 2,304 values); a 64-token answer completed that way, so the caches still answered after
+the reference coda had written over their rows.
+
+## 9. What was and was not verified
 
 * Compiles: `cmake --build … --target strata-poly` exit 0 (Ninja, Release, sm_86, CUDA 12.8) at commit time.
 * GPU sanity, 1K context, 64 ids a prompt, 64 generated tokens, temperature 0, one process a mode:
@@ -171,13 +206,14 @@ twice gave identical ids (see §9).
     ids, and `hidden --loopcd-w 0` the same ids as `off`; `hidden --loopcd-w 0.4` differed (results in the report).
   * `logits` / `adaptive` ran a full 64-token answer after the fix, one reference coda a token, with the KV check
     "the coda's input is the saved h_1 (0 of 2304 differ)" on every token — the caches still answered after it.
-* The element checks (`tools/loopcd_check.py`, §9) on the dumps: results in the report.
+* The element checks (§8): hidden `w = 0` bit-identical to `h_R`, hidden `w = 0.4` equal to the fused
+  `fmaf(w, h_R − h_1, h_R)` within one ulp (1.9e-7 relative), the reference coda's input exactly the saved `h_1`.
 * **Not verified**: quality (no NLL run was made), the 32K/250K paths, `--layer-split`, `STRATA_INK_ZHA` (refused),
   `step()`'s batched rows (left unguided on purpose), and the single-graph "whole step" replay path.
 * Expected, not measured: `logits`/`adaptive` cost one coda a step, and with graphs off their decode is slower than
   the rest of the engine's; `hidden` costs one launch.
 
-## 9. Exact commands for the GPU owner
+## 10. Exact commands for the GPU owner
 
 ```bash
 # build (isolated worktree, its own build dir)

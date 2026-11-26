@@ -133,6 +133,8 @@ struct Options {
     bool loop_bf16 = false;       ///< Inkling 2: its loop controllers' matrices in BF16, not the file's F32 (--loop-bf16)
     // LoopCD (Inkling 2's looped core, LOOPCD.md): --loopcd off|hidden|logits|adaptive over STRATA_LOOPCD, with
     // --loopcd-w (w, or the adaptive form's w_max) and --loopcd-pass (the reference pass, 1-based).  Off by default.
+    int passes = 0;               ///< --passes: fewer passes of Inkling 2's looped core than the file's loop.count
+                                  ///< (2..count); 0: the file's.  The caches and the visit graph are sized from it.
     std::string loopcd;           ///< --loopcd: empty leaves STRATA_LOOPCD's value
     float loopcd_w = -1.f;        ///< --loopcd-w; below 0: STRATA_LOOPCD_W's value (0.5)
     int loopcd_pass = 0;          ///< --loopcd-pass; 0: STRATA_LOOPCD_PASS's value (1)

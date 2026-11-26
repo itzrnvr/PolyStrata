@@ -206,7 +206,16 @@ void Inkling2::load_geometry() {
     need(n_unpadded_ > 0 && n_unpadded_ <= n_vocab_, "bad vocab_size_unpadded");
     core_start_ = shape_i("loop.start");
     core_end_ = shape_i("loop.end");
-    n_pass_ = shape_i("loop.count");
+    file_passes_ = shape_i("loop.count");
+    n_pass_ = file_passes_;
+    // --passes: fewer passes of the core than the file's loop.count (2..count).  The visit graph and the caches are
+    // sized from n_pass_ (slots_, visit_of(), the recordings' keys), so nothing else has to change; what does not
+    // adapt is refused below (a drafter's visit indices) and the metadata is still the file's (file_passes_).
+    if (opt_.passes > 0) {
+        const std::string bad = "--passes is 2 to the file's loop.count (" + std::to_string(file_passes_) + ")";
+        need(opt_.passes >= 2 && opt_.passes <= file_passes_, bad.c_str());
+        n_pass_ = opt_.passes;
+    }
     rank_ = shape_i("loop.gate_rank");
     const MetaValue* varying = find("loop.varying");
     need(!varying || varying->u == 0, "a loop of a varying number of passes is not supported");
@@ -365,7 +374,7 @@ void Inkling2::load_geometry() {
     // an Unsloth file lists the applications (48 for Inkling 2 Mini), so a layer's value is its first application's;
     // index il there would be right only while the pattern's period divides the loop's length
     for (int il = 0; il < n_layer_; ++il) {
-        const size_t v = unsloth_ ? (size_t) visit_of(il, 0) : (size_t) il;
+        const size_t v = unsloth_ ? (size_t) visit_with(il, 0, file_passes_) : (size_t) il;
         need(v < pattern->items.size(), "attention.sliding_window_pattern has no value for every layer");
         swa_[(size_t) il] = pattern->items[v].u != 0;
     }
@@ -373,13 +382,15 @@ void Inkling2::load_geometry() {
     if (unsloth_)
         for (int il = 0; il < n_layer_; ++il)
             for (int p = 0; p < (il >= core_start_ && il < core_end_ ? n_pass_ : 1); ++p) {
-                const size_t v = (size_t) visit_of(il, p);
+                const size_t v = (size_t) visit_with(il, p, file_passes_);
                 need(v < pattern->items.size() && (pattern->items[v].u != 0) == swa_[(size_t) il],
                      "attention.sliding_window_pattern differs between a layer's applications");
             }
     df2_pack_ = opt_.draft_model.size() >= 5 && opt_.draft_model.compare(opt_.draft_model.size() - 5, 5, ".pack") == 0;
     if (!opt_.draft_model.empty() && !df2_pack_) ds_open();
     if (df2_pack_) { ds_visit_[0] = 5; ds_visit_[1] = 23; ds_visit_[2] = 41; }
+    need(n_pass_ == file_passes_ || (opt_.draft_model.empty() && !df2_pack_),
+         "--passes with a draft model: the drafter's taps are visits of the file's full loop, so the two do not mix");
     if (opt_.window == 0) opt_.window = ds_file_ ? ds_block_ : (df2_pack_ ? 8 : 1);
     zha_load();
     // The index keeps one sequence's leaves, ring and summaries, and has not been run beside the drafter.
@@ -1087,8 +1098,8 @@ void Inkling2::assign_scratch() {
             loopcd_z1_ = fbuf((size_t) loopcd_chunk_ * n_vocab_);
             loopcd_w_row_ = fbuf(loopcd_chunk_);
             loopcd_conv_ = fbuf((size_t) (n_layer_ - core_end_) * past_floats());
-            if (loopcd_.debug) loopcd_check_ = fbuf(e);
         }
+        if (loopcd_.debug) loopcd_check_ = fbuf(e);   // the hidden form's check reads h_R back too
     }
     std::copy(bl_, bl_ + kBlocks, home_);
     home_[kBlocks] = bank_;
