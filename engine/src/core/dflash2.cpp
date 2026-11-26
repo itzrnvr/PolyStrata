@@ -196,6 +196,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     if (std::fread(index.data(), 1, hdr[2], f) != hdr[2]) { err = "dflash2: the pack's index is cut short"; return false; }
     const long data_off = 12 + (long) hdr[2];
     uint64_t total = 0;
+    int pack_block = kRows;   // the trained block length; a pack that drafts a different block cannot run here
     for (size_t i = 0; i < index.size();) {
         const size_t j = index.find('\n', i);
         if (j == std::string::npos) break;
@@ -218,6 +219,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             else if (key == "rank") rank_ = std::atoi(c);
             else if (key == "mask_token") mask_token_ = std::atoi(c);
             else if (key == "vocab") vocab_ = std::atoll(c);
+            else if (key == "block") pack_block = std::atoi(c);
             else if (key == "taps") {
                 taps_.clear();
                 for (const char* q = c; *q;) { taps_.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q == ',') ++q; }
@@ -231,6 +233,11 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     }
     if (tensors_.empty() || NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || (N_ != 2560 && N_ != 2304) || L_ > 8 || window_ + 16 > kRing) {
         err = "dflash2: the pack's shape is not a drafter this engine was written for (Flash-Next 2560 or Inkling 2304)";
+        return false;
+    }
+    if (pack_block != kRows) {
+        err = "dflash2: the pack's block is " + std::to_string(pack_block) + ", this engine drafts " + std::to_string(kRows) +
+              " (anchor + " + std::to_string(kDrafts) + " masks); a different block needs a matching drafter";
         return false;
     }
     if (N_ == 2304) kernels::df2_gemm_variant(1);   // Inkling's 2304/6912 reduction dims: the remainder-safe gemm4_kernel
@@ -1241,6 +1248,9 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n_new);
     ms_draft += ms_since(t0);
     ++rounds;
+    if (timing_ && rounds % 25 == 0)   // DEBUG: drafter-only cost per block (GPU ms and wall ms), periodic so a kill still shows it
+        std::fprintf(stderr, "strata dflash2 timing: %lld blocks, draft GPU %.3f ms/block, wall %.3f ms/block (ndraft %d)\n",
+                     (long long) rounds, ms_gpu / (double) rounds, ms_draft / (double) rounds, ndraft_);
     return true;
 }
 
