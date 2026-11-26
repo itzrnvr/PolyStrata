@@ -194,10 +194,12 @@ reference pass's capture is deterministic, and **only the blend moves the state*
 runs report **0 of 145,152 differ** — the 20,531 differences above were the checker's two-rounding emulation and the
 double `0.4` (0.4000000059604645 is the float32 one), not the kernel.
 
-Checked again on the merged tree (`loopcd-merged`, the K8V4/ZHA/DFlash2 line): the same two element runs PASS
-(0 of 145,152 differ for both weights) and the `off` arm of the fixed set reproduces **NLL 1.245707375, ppl 3.4754**
-item for item (w00 1.7144, w01 1.6386, w02 0.2536, w03 1.0885, w04 1.1680, w05 1.3003, w06 1.5466, w07 1.2556) —
-the merge leaves the default path bit-identical.
+Checked again on the merged tree (`loopcd-merged` at `aeff613`, the K8V4/ZHA/DFlash2 line with 420a0f5's
+determinism + arena control, exe 02:51:13): hidden `w=0` is `h_R` (0 of 145,152 differ), hidden `w=0.4` is
+`fmaf(0.4f, h_R - h_1, h_R)` (0 differ), the logits coda's input is the saved `h_1` (0 of 2,304 differ), and the
+`off` arm of the fixed set reproduces **NLL 1.245707375, ppl 3.475392** item for item (w00 1.7144, w01 1.6386,
+w02 0.2536, w03 1.0885, w04 1.1680, w05 1.3003, w06 1.5466, w07 1.2556) — the merge leaves the default path
+bit-identical.
 
 The logits and adaptive runs print `LoopCD check: the coda's input is the saved h_1 (0 of 2304 differ)` on every
 token (2,304 = one row of 2,304 values); a 64-token answer completed that way, so the caches still answered after
