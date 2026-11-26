@@ -213,7 +213,48 @@ the reference coda had written over their rows.
 * Expected, not measured: `logits`/`adaptive` cost one coda a step, and with graphs off their decode is slower than
   the rest of the engine's; `hidden` costs one launch.
 
-## 10. Exact commands for the GPU owner
+## 10. Measured: the same-ids table, and 2 passes
+
+One reference sequence: 64-id prompt, 128 greedy ids from `off`, then every arm scored **the same 128 ids** with
+`--score-ids` (one `set D=` line in the batch, eight uses — the arms cannot have seen different text). Pin
+`STRATA_GPU_EXPERTS=1200`, `STRATA_FREEZE_EXPERTS=1`, `--expert-swaps 0`, temperature 0. Inkling 2 Mini, 8 GB 3070 Ti
+Laptop, one process an arm.
+
+| arm | mean cont NLL (nats) | ppl | vs off | decode tok/s (median of 3 x 128) |
+| --- | --- | --- | --- | --- |
+| off | 0.176135 | 1.1926 | — | 11.18 |
+| hidden w=0.4 | 0.183411 | 1.2013 | +4.1% | 11.06 |
+| logits w=0.4 | 0.288586 | 1.3345 | +63.8% | 8.54 |
+| adaptive w=0.5 | 0.234707 | 1.2645 | +33.3% | 12.02 (noise) |
+| passes=2, off | 0.789645 | 2.2026 | **+348%** | 20.80 |
+| passes=2, hidden w=0.4 | 0.967747 | 2.6320 | **+449%** | 21.98 |
+
+`passes=3, hidden w=0.4` scored 0.183411 — the same digits as the 3-pass hidden arm, which is the consistency check
+that the scored ids were the same.
+
+Read this with its caveat: the scored ids are the model's **own greedy continuation**, a saturated loop (top
+probability 0.998–0.9996), so the absolute NLLs are tiny and say nothing about real text. What it does show is the
+ordering at equal tokens, and one result that is large enough to survive the caveat: **two passes of the core do not
+keep the model's quality** — the same ids cost 4.5x the NLL, and `hidden` at two passes does not recover it. The
+1.35x decode speed of two passes (20.8 vs 11.2 tok/s here) is therefore not a safe lever on this model without
+training, and it is not the same thing as the paper's half-depth result (which is trained or distilled for it).
+
+Selecting 1200 experts of 3072 means most tokens run on the CPU, so these tok/s are this box's pinned-split numbers,
+not the model's ceiling. The per-run spread at this pin was large (7.5–17.8 tok/s over three runs), so differences
+under about 20% are inside the noise.
+
+The real benchmark is `tools/loopcd_fixed_eval.py` on the lead's fixed set (26 items, 4096/16384-token prompts,
+128-token **real** continuations, 3328 scored tokens, sha256 `92c8b65d…10e3f`), which never generates:
+
+```
+python tools/loopcd_fixed_eval.py --exe build-loopcd/strata-poly.exe --model MODEL.gguf --all --json loopcd.json
+```
+
+One item an arm is one prompt read (4096 tokens at the pinned split, ~80 s) plus 128 scored tokens, so the full six
+arms x 26 items x 2 runs is about 7 hours on this box: run it when the card is otherwise idle, or `--items 6` for a
+paired subset in about 2 hours.
+
+## 11. Exact commands for the GPU owner
 
 ```bash
 # build (isolated worktree, its own build dir)
