@@ -154,10 +154,10 @@ __global__ void dequant_kernel(const int8_t* __restrict__ codes, const uint16_t*
     if (r < valid) {
         const size_t at = size_t(row + r) * rs;   // rs: a row's values in the cache (Kvq8::rs), a multiple of 32
         if (f16) x = f16[at + i];
-        else if (v4) {   // K8V4: a nibble a value (code - 7), a half scale a head (ss = kv_heads a row)
+        else if (v4) {   // K8V4: a nibble a value (code - 7), a half scale per 32 values (ss = rs / 32)
             const uint8_t b = (uint8_t) codes[at + i / 2];
             const int q = (b >> (4 * (i & 1))) & 15;
-            x = __float2half((float) (q - 7) * __half2float(__ushort_as_half(scales[size_t(row + r) * ss + i / dim])));
+            x = __float2half((float) (q - 7) * __half2float(__ushort_as_half(scales[at / 32 + i / 32])));
         } else x = __float2half((float) codes[at + i] * __half2float(__ushort_as_half(scales[at / 32 + i / 32])));
     }
     out[size_t(r) * width + i] = x;

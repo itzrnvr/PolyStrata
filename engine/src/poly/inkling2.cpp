@@ -2083,7 +2083,7 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
         attend_batch(blas_, q_, kvq8_ ? nullptr : S.keys, kvq8_ ? nullptr : S.vals, pos_, n, score_, score_n_, awork_,
                      att_, head_dim_, n_head_, n_kv_, a.scale, st_, a.window, a.ring, false,
                      q8(S.keys, krow, kcodes, krow / 32, false),
-                     q8(S.vals, vrow, vcodes, kvv4_ ? (size_t) n_kv_ : vrow / 32, kvv4_),
+                     q8(S.vals, vrow, vcodes, vrow / 32, kvv4_),
                      kw, kw ? kw + kvw_halves_ : nullptr, kvw_halves_, zeros_, nullptr, &bias);
         ink_mul_sigmoid(att_, gate_, (size_t) n * hq, st_);
     } else {

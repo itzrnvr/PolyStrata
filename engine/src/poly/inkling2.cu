@@ -225,23 +225,24 @@ __device__ __forceinline__ void kv_store(const float* v, void* cache, long long 
 }
 
 // ---- K8V4 values (InkAttn::kvv4, STRATA_KV_K8V4): a row the n_kv heads' dim nibbles (2 values a byte, code+7 in
-// 0..14), then a half scale a head (its largest magnitude over 7).  Keys stay Q8_0.  ink_kvq4_row() bytes a row. ----
-__device__ __forceinline__ size_t kvq4_row(int n_kv, int dim) { return (size_t) n_kv * dim / 2 + (size_t) n_kv * 2; }
+// 0..14), then a half scale per 32 values (q4_0's block, the q8 cache's scale layout).  Keys stay Q8_0.  ink_kvq4_row(). ----
+__device__ __forceinline__ size_t kvq4_row(int n_kv, int dim) { return (size_t) n_kv * dim / 2 + (size_t) n_kv * dim / 32 * 2; }
 __device__ void kvq4_store(const float* v, uint8_t* cache, long long cell, int n_kv, int dim, int h, float* part) {
     __syncthreads();   // the norm wrote v[t] a thread; this reads v[2t], v[2t+1]: every thread's write must land
-    float a = 0.0f;
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) a = fmaxf(a, fabsf(v[i]));
-    a = block_max(a, part);
-    const float d = a > 0.0f ? a / 7.0f : 1.0f, id = 1.0f / d;
     uint8_t* row = cache + (size_t) cell * kvq4_row(n_kv, dim);
     uint8_t* codes = row + (size_t) h * (dim / 2);
-    for (int i = threadIdx.x; i < dim / 2; i += blockDim.x) {   // a thread a byte: its two nibbles, no race
-        const int q0 = min(14, max(0, (int) roundf(v[2 * i] * id) + 7));
-        const int q1 = min(14, max(0, (int) roundf(v[2 * i + 1] * id) + 7));
-        codes[i] = (uint8_t) (q0 | (q1 << 4));
+    uint16_t* scales = reinterpret_cast<uint16_t*>(row + (size_t) n_kv * (dim / 2));
+    const int lane = threadIdx.x & 31;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {   // a warp's 32 lanes own 32 consecutive values: one scale block
+        const float x = v[i];
+        float a = fabsf(x);
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o, 32));
+        const float d = a > 0.0f ? a / 7.0f : 1.0f, id = 1.0f / d;
+        const int q = min(14, max(0, (int) roundf(x * id) + 7));
+        const int qn = __shfl_down_sync(0xffffffffu, q, 1, 32);
+        if ((lane & 1) == 0) codes[i >> 1] = (uint8_t) (q | (qn << 4));   // even lane writes the byte of values i, i+1
+        if (lane == 0) scales[((size_t) h * dim + i) >> 5] = __half_as_ushort(__float2half(d));
     }
-    if (threadIdx.x == 0)
-        reinterpret_cast<uint16_t*>(row + (size_t) n_kv * (dim / 2))[h] = __half_as_ushort(__float2half(d));
 }
 
 constexpr int kQueries = 4;
@@ -1510,7 +1511,7 @@ __device__ __forceinline__ void lane_q4(const void* cache, long long row, int n_
                                         float* out) {
     const uint8_t* r = (const uint8_t*) cache + (size_t) row * kvq4_row(n_kv, dim);
     const size_t at = (size_t) g * dim + lane * n;
-    const float d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(r + (size_t) n_kv * (dim / 2))[g]));
+    const float d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(r + (size_t) n_kv * (dim / 2))[at >> 5]));
 #pragma unroll
     for (int c = 0; c < kLaneHalves; ++c) {
         if (c < n) {
@@ -2290,9 +2291,9 @@ __global__ void __launch_bounds__(TOKENS / 16 * G * 32, 1) ink_flash_kernel(InkA
                 if (whole) {
                     const long long cell = a.ring > 0 ? key % a.ring : key;
                     for (int side = 0; side < 2; ++side) {
-                        if (a.kvv4 && side) {   // K8V4: the value is 4-bit per token, a half scale a head
+                        if (a.kvv4 && side) {   // K8V4: the value is 4-bit per token, a half scale per 32 values
                             const uint8_t* row = (const uint8_t*) a.vals + (size_t) cell * kvq4_row(a.n_kv, DIM);
-                            const float d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(row + (size_t) a.n_kv * (DIM / 2))[g]));
+                            const float d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(row + (size_t) a.n_kv * (DIM / 2))[((size_t) g * DIM + c) >> 5]));
                             const uint8_t* codes = row + ((size_t) g * DIM + c) / 2;
                             uint32_t h[4];
 #pragma unroll

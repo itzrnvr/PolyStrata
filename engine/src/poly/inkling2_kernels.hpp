@@ -338,8 +338,8 @@ int ink_flash_tokens(const InkAttn& a);
 inline size_t ink_kv8_row(int n_kv, int dim) { return (size_t) n_kv * dim + (size_t) n_kv * sizeof(float); }
 /// A Q8_0 cache row's bytes (InkAttn::kvq8): n_kv * dim codes, then n_kv * dim / 32 half scales.
 inline size_t ink_kvq8_row(int n_kv, int dim) { return (size_t) n_kv * dim + (size_t) n_kv * dim / 32 * sizeof(uint16_t); }
-/// A K8V4 value row's bytes: n_kv * dim / 2 nibble codes, then n_kv half scales (one a head, per token).
-inline size_t ink_kvq4_row(int n_kv, int dim) { return (size_t) n_kv * dim / 2 + (size_t) n_kv * sizeof(uint16_t); }
+/// A K8V4 value row's bytes: n_kv * dim / 2 nibble codes, then n_kv * dim / 32 half scales (one per 32 values).
+inline size_t ink_kvq4_row(int n_kv, int dim) { return (size_t) n_kv * dim / 2 + (size_t) n_kv * dim / 32 * sizeof(uint16_t); }
 /// Whether ink_attend_batch() runs here (FP8 caches need it: attend_batch() reads fp16 only).
 bool ink_kv8_ok();
 
