@@ -43,14 +43,32 @@ cannot either (the error is from the full history). The per-32 implementation wa
 **The 46.2 tok/s figure is withdrawn** (it was a non-frozen tail-skip-4 run, not reproduced under the
 clean frozen protocol).
 
-### NLL gate — pending (scoring-path blockers in this build)
-The deliverable is teacher-forced NLL (q8 vs K8V4, same pinned split) on the fixed human-text set
-`D:\PolyStrata\terminal\fixed_set.json` (26 items, 3328 scored continuation tokens; README+DETAILS+MODELS
-prose), via `mean_cont_nll = (nll_full*(P+C) - nll_prompt*P)/C`. Attempted with `tools/force_check.py`:
-- `score --path prompt` (STRATA_LOGPOS, full-precision logp(forced)) adds `--short-read`, which this
-  build's `--serve` parser rejects ("unknown option --short-read") → engine prints usage, exits.
-- `score --path decode` (STRATA_FOLLOW + STRATA_FOLLOW_LOGPOS) did not force the continuation in this
-  build's serve decode loop ("122 differ from the forced continuation", "0 positions scored").
-The TSV `lp_t` column IS exact logp(forced) (NLL-capable, not top-2-limited); the blocker is driving the
-scoring path, not the precision. A working `--score-ids`/prompt-logpos path is needed to close the gate.
-Flag stays **off by default** until the NLL delta is measured (acceptable if ≲1–2% with coherent text).
+### NLL gate — PASSED (+0.20%, within run-to-run noise)
+Teacher-forced NLL on the fixed human-text set `D:\PolyStrata\terminal\fixed_set.json` (26 items:
+24×4096+128, 2×16384+128; 3328 scored continuation tokens; README+DETAILS+MODELS prose). Same pinned
+split every arm (`STRATA_FREEZE_EXPERTS=1 STRATA_GPU_EXPERTS=1200 --expert-swaps 0 --tail-skip 0`).
+Scoring path: a new `--score-set <tsv> --score-out <tsv>` batch mode in `engine/src/poly/main.cpp`
+(`score_set`): one engine load scores all 26 items; the prompt is prefilled (not scored), the
+continuation is forced (`Session::follow`, single-token eval `most=1, look=false`), and each position's
+**exact full-vocab softmax logp(forced)** is written (not a top-N cut). `force_check.py` could not drive
+this build (its `--path prompt` adds `--short-read`, which the poly `--serve` parser rejects; its
+`--path decode` STRATA_FOLLOW is not wired in the poly serve loop), so the batch scorer replaces it.
+Audit: every arm scored 3328/3328 positions, forced token == set token at all positions (mismatch=0).
+
+| arm | mean NLL | perplexity |
+|---|---|---|
+| q8a | 1.28824 | 3.6264 |
+| q8b | 1.29177 | 3.6392 |
+| k4a | 1.29370 | 3.6463 |
+| k4b | 1.29151 | 3.6383 |
+| **q8 mean** | **1.29000** | **3.6328** |
+| **k4 mean** | **1.29260** | **3.6423** |
+
+**Paired per-item delta (k4−q8) = +0.00260 ± 0.00475 SE = +0.202% NLL (n=26); perplexity +0.26%.**
+The delta is below its own standard error and below the q8a↔q8b run-to-run spread (0.00353), so the
+4-bit V quality cost is **within measurement noise** — far under the 1–2% acceptance bar. (Greedy text
+still differs char-by-char over 31K, but the held-text likelihood is statistically unchanged.)
+
+**Decision:** K8V4 is quality-safe (+0.2% NLL, within noise) for +8% decode / +16% prefill at 31K.
+The flag stays **off by default** (opt-in `STRATA_KV_K8V4=1`) as the conservative shipping choice; the
+NLL gate no longer blocks enabling it.

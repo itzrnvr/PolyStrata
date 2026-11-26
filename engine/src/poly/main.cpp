@@ -1753,6 +1753,64 @@ void print_top(const float* logits, int n_vocab, int n) {
     std::fprintf(stderr, "\n");
 }
 
+// Teacher-forced NLL over a set, one engine load: each line is  id \t prompt-ids \t continuation-ids.  The prompt is
+// prefilled (not scored); the continuation is forced through --follow's path and every position's exact logp(forced)
+// is written (full-vocab softmax, not a top-N cut), so mean NLL / perplexity follow from it.  Single-token eval:
+// most=1, look=false, no draft block, so picked_from is the clean distribution the forced token was taken from.
+int score_set(Session& ss, const std::string& set_path, const std::string& out_path, const Sampling& s) {
+    std::ifstream in(set_path);
+    if (!in) { std::fprintf(stderr, "score-set: cannot open %s\n", set_path.c_str()); return 2; }
+    std::FILE* out = std::fopen(out_path.c_str(), "wb");
+    if (!out) { std::fprintf(stderr, "score-set: cannot open %s\n", out_path.c_str()); return 2; }
+    ss.reads_logits = true;
+    ss.most = 1;
+    ss.look = false;
+    std::atomic<bool> stop{false};
+    Pictures no_pics;
+    const int nv = ss.engine.n_vocab();
+    std::string ln;
+    int items = 0;
+    long long scored = 0;
+    while (std::getline(in, ln)) {
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        if (ln.empty()) continue;
+        const size_t t1 = ln.find('\t'), t2 = ln.find('\t', t1 + 1);
+        if (t1 == std::string::npos || t2 == std::string::npos) continue;
+        const std::string id = ln.substr(0, t1);
+        std::vector<int32_t> prompt, cont;
+        if (!parse_ids(ln.substr(t1 + 1, t2 - t1 - 1).c_str(), prompt)) continue;
+        if (!parse_ids(ln.substr(t2 + 1).c_str(), cont)) continue;
+        if ((int64_t) prompt.size() + (int64_t) cont.size() > ss.engine.max_context()) {
+            std::fprintf(stderr, "score-set: %s skipped, %zu + %zu exceeds max-context %lld\n", id.c_str(),
+                         prompt.size(), cont.size(), (long long) ss.engine.max_context());
+            continue;
+        }
+        ss.follow = &cont;
+        int pos = 0;
+        const auto on_token = [&](int32_t t) {
+            const float* lg = ss.picked_from;
+            if (lg && pos < (int) cont.size() && t >= 0 && t < nv) {
+                float mx = lg[0];
+                for (int i = 1; i < nv; ++i) if (lg[i] > mx) mx = lg[i];
+                double sum = 0.0;
+                for (int i = 0; i < nv; ++i) sum += std::exp((double) (lg[i] - mx));
+                const double logp = (double) (lg[t] - mx) - std::log(sum);
+                std::fprintf(out, "%s\t%d\t%d\t%.9g\n", id.c_str(), pos, (int) t, logp);
+                ++scored;
+            }
+            ++pos;
+        };
+        ss.generate(prompt, no_pics, -1, -1, (int64_t) cont.size(), s, stop, on_token,
+                    [](int64_t, int64_t, double, bool) {});
+        ss.follow = nullptr;
+        ++items;
+        std::fprintf(stderr, "score-set: %s P=%zu C=%zu scored=%d\n", id.c_str(), prompt.size(), cont.size(), pos);
+    }
+    std::fclose(out);
+    std::fprintf(stderr, "score-set: %d items, %lld scored positions -> %s\n", items, scored, out_path.c_str());
+    return 0;
+}
+
 int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad, long long max_new,
          const Sampling& s, int top_probs) {
     std::atomic<bool> stop{false};
@@ -2119,6 +2177,7 @@ int main(int argc, char** argv) {
     bool stagger = false;   // --check-stagger
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow;
+    std::string score_set_path, score_out_path;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> const char* {
@@ -2217,6 +2276,8 @@ int main(int argc, char** argv) {
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
+        else if (a == "--score-set") score_set_path = val();
+        else if (a == "--score-out") score_out_path = val();
         else if (a == "--max-new") max_new = std::atoll(val());
         else if (a == "--temperature") s.temperature = std::strtof(val(), nullptr);
         else if (a == "--top-k") s.top_k = std::atoi(val());
@@ -2241,7 +2302,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {
+    if (o.model.empty() || (!want_serve && ids.empty() && score_set_path.empty()) ||
+        (max_new < 1 && score_set_path.empty())) {
         usage();
         return 2;
     }
@@ -2354,6 +2416,8 @@ int main(int argc, char** argv) {
             rc = 2;
         } else if (check > 0) {
             rc = check_batch(engine, ids, check, max_new, stagger);
+        } else if (!score_set_path.empty()) {
+            rc = score_set(ss, score_set_path, score_out_path.empty() ? "nll.tsv" : score_out_path, s);
         } else {
             Pictures pictures;
             if (!images.empty()) {
