@@ -985,6 +985,9 @@ protected:
     bool freeze_experts_asked_ = false;      ///< the env was set: refreeze_experts() puts it back after the
                                              ///< serve VRAM resize lifted it (unfreeze_experts())
     int expert_cap_ = -1;                    ///< STRATA_GPU_EXPERTS: the expert cache holds this many, for the run
+    std::string profile_save_path_;          ///< STRATA_PROFILE_SAVE: save_profile() writes here, never over the
+                                             ///< input profile (a bench reads a frozen copy; the input must not move)
+    size_t arena_pin_mib_ = 0;               ///< STRATA_GPU_ARENA: the expert cache arena is trimmed to this many MiB
     void* blas_ = nullptr; ///< cuBLAS on st_
     void* ev_ = nullptr;   ///< marks the router's copy to the host: ev_row_'s first, or a window's row's own
     void* ev_row_[8] = {}; ///< one for each token a window can have

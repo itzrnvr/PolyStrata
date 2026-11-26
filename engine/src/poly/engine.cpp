@@ -2415,6 +2415,14 @@ void Engine::fill_expert_cache() {
     }
 
     n_trade_ = (int) sizes.size();
+    {   // the slot-size spread: ranking by hits/byte differs from raw hits only where layer slot sizes differ
+        size_t mn = SIZE_MAX, mx = 0; double sum = 0; int nl = 0;
+        for (const Layer& L : layers_)
+            if (L.moe && L.slot_bytes) { mn = std::min(mn, L.slot_bytes); mx = std::max(mx, L.slot_bytes); sum += (double) L.slot_bytes; ++nl; }
+        if (nl)
+            std::fprintf(stderr, "strata-poly: expert slot bytes over %d layers: min %zu max %zu mean %.0f (max/min %.3f)\n",
+                         nl, mn, mx, sum / nl, mn ? (double) mx / (double) mn : 0.0);
+    }
     if (claim_later) {
         // What the engine can use is every expert's slot, the attention caches' whole address range and 512 MiB for the
         // staging buffer and the rounding: a card that holds more than that keeps the rest for its other programs.
@@ -2470,6 +2478,18 @@ void Engine::fill_expert_cache() {
         }
     }
 #endif
+    // STRATA_GPU_ARENA: trim the arena (and so the fit room below) to a fixed byte budget.  At a fixed room the same
+    // (layer, expert) pairs come back every run, given a fixed ranking input (a frozen profile).  The pin must fit.
+    if (arena_pin_mib_ > 0) {
+        const size_t pin = arena_pin_mib_ << 20;
+        const size_t have = free_b > reserve ? free_b - reserve : 0;
+        if (have < pin)
+            throw std::runtime_error("STRATA_GPU_ARENA=" + std::to_string(arena_pin_mib_) + ": the card has " +
+                                     std::to_string(have >> 20) + " MiB free for the expert cache, less than the pin");
+        arena = std::min(arena, pin);
+        std::fprintf(stderr, "strata-poly: STRATA_GPU_ARENA: the expert cache arena pinned to %zu MiB (room %zu MiB)\n",
+                     arena_pin_mib_, arena >> 20);
+    }
     if (expert_cap_ > 0 && arena < all) short_of(arena, all);
     if (arena == 0) return;
     if (vmm_) {   // in pieces, so that it can give some up to the attention caches (shrink_cache()) and grow
@@ -2553,10 +2573,10 @@ void Engine::fill_expert_cache() {
 #if !defined(STRATA_GPU_METAL)
     uploaded(at_il);
 #endif
-    // STRATA_GPU_EXPERTS: which experts the cache holds, an FNV-style hash of its (layer, expert) pairs (FNV-1a's
-    // constants, one 32-bit value a step).  Only there is the set fixed for the run; experts of several sizes are
-    // taken past one that does not fit, so two runs can cache as many experts but not the same ones.  (N = 0: above.)
-    if (expert_cap_ > 0) {
+    // Which experts the cache holds: an FNV-style hash of its (layer, expert) pairs (FNV-1a's constants, one 32-bit
+    // value a step).  Printed for every filled cache so a bench can record the set each run; with a frozen profile and
+    // a fixed arena the same pairs come back every run.  (STRATA_GPU_EXPERTS=0 prints its empty-set line above.)
+    if (cached_ > 0) {
         uint64_t h = 14695981039346656037ULL;
         int n = 0;
         for (size_t il = 0; il < layers_.size(); ++il)
@@ -3423,6 +3443,21 @@ void Engine::load(const Options& o) {
                              "(STRATA_FREEZE_EXPERTS): greedy answers are a function of the request alone, "
                              "and the only cache change after load is the serve VRAM resize\n");
     }
+    // STRATA_PROFILE_SAVE=<path>: send the accumulating profile to a side file, never over the input.  A bench reads
+    // a frozen copy of the profile; if save_profile() rewrote that copy, the next run's ranking input would move and
+    // the cached set with it.  Production keeps writing opt_.profile (it learns the workload); a bench redirects here.
+    if (const char* v = std::getenv("STRATA_PROFILE_SAVE"); v && *v) {
+        profile_save_path_ = v;
+        std::fprintf(stderr, "strata-poly: STRATA_PROFILE_SAVE: the profile accumulates to %s (the input profile is "
+                             "left as it was)\n", v);
+    }
+    // STRATA_GPU_ARENA=<MiB>: trim the expert cache arena to a fixed byte budget, so two runs fill the same room.
+    if (const char* v = std::getenv("STRATA_GPU_ARENA"); v && *v) {
+        char* end = nullptr;
+        const long long m = std::strtoll(v, &end, 10);
+        if (*end || m < 0) throw std::runtime_error(std::string("STRATA_GPU_ARENA=") + v + " is not a number of MiB");
+        arena_pin_mib_ = (size_t) m;
+    }
     cudaStream_t st = nullptr;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cudaStreamCreate");
     st_ = st;
@@ -4177,7 +4212,8 @@ void Engine::alloc() {
 
 void Engine::save_profile() const {
     if (opt_.profile.empty()) return;
-    const std::string tmp = opt_.profile + ".tmp";
+    const std::string dest = profile_save_path_.empty() ? opt_.profile : profile_save_path_;
+    const std::string tmp = dest + ".tmp";
     // every card's engine counts its own layers' experts, and the last one's profile has the draft block's too
     const Engine* last = this;
     while (last->next_) last = last->next_.get();
@@ -4196,8 +4232,8 @@ void Engine::save_profile() const {
     }
     const bool written = std::fclose(f) == 0;
     std::error_code ec;
-    if (written) std::filesystem::rename(tmp, opt_.profile, ec);   // std::rename replaces no file on Windows
-    if (!written || ec) throw std::runtime_error("cannot write " + opt_.profile);
+    if (written) std::filesystem::rename(tmp, dest, ec);   // std::rename replaces no file on Windows
+    if (!written || ec) throw std::runtime_error("cannot write " + dest);
 }
 
 void Engine::reset() {
