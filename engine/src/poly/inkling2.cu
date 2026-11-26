@@ -228,6 +228,7 @@ __device__ __forceinline__ void kv_store(const float* v, void* cache, long long 
 // 0..14), then a half scale a head (its largest magnitude over 7).  Keys stay Q8_0.  ink_kvq4_row() bytes a row. ----
 __device__ __forceinline__ size_t kvq4_row(int n_kv, int dim) { return (size_t) n_kv * dim / 2 + (size_t) n_kv * 2; }
 __device__ void kvq4_store(const float* v, uint8_t* cache, long long cell, int n_kv, int dim, int h, float* part) {
+    __syncthreads();   // the norm wrote v[t] a thread; this reads v[2t], v[2t+1]: every thread's write must land
     float a = 0.0f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) a = fmaxf(a, fabsf(v[i]));
     a = block_max(a, part);
@@ -1422,10 +1423,12 @@ __global__ void ink_qkv_win_kernel(QkvArgs g, int rows, float* ksnap, float* vsn
             else clip_head(head, nullptr, a.qk_thr, a.dim, 0.0f, 1.0f, pt, part);
             long long cell = (a.at ? a.at[0] : (long long) a.pos) + t;
             if (a.ring > 0) cell %= a.ring;
-            if (a.kvv4 && is_v) kvq4_store(head, (uint8_t*) cache, cell, a.n_kv, a.dim, h, part);
-            else if (KV != kKvF16) kv_store<KV>(head, cache, cell, a.n_kv, a.dim, h, part);
-            else if (i < a.dim)
-                ((__half*) cache)[size_t(cell) * channels + size_t(h) * a.dim + i] = __float2half(head[i]);
+            if (cache) {   // a full layer under the ZHA index has no base cache: zha_attention takes k_/v_ to the leaves
+                if (a.kvv4 && is_v) kvq4_store(head, (uint8_t*) cache, cell, a.n_kv, a.dim, h, part);
+                else if (KV != kKvF16) kv_store<KV>(head, cache, cell, a.n_kv, a.dim, h, part);
+                else if (i < a.dim)
+                    ((__half*) cache)[size_t(cell) * channels + size_t(h) * a.dim + i] = __float2half(head[i]);
+            }
             __syncthreads();
         }
         if (i < a.dim) {
@@ -1433,8 +1436,10 @@ __global__ void ink_qkv_win_kernel(QkvArgs g, int rows, float* ksnap, float* vsn
             float* snap = is_v ? vsnap : ksnap;
             if (snap && snap_bits) {
                 int k = 0;
-                for (unsigned sb = snap_bits; sb; sb &= sb - 1, ++k)
+                for (unsigned sb = snap_bits; sb; sb &= sb - 1, ++k) {
+                    if (__ffs(sb) > rows) asm volatile("trap;");   // a snapshot token past the call's rows reads x out of bounds
                     conv_state_into(x, state, snap + size_t(k) * snap_stride, channels, a.taps, __ffs(sb), c);
+                }
             }
             conv_state_at(x, state, channels, a.taps, rows, c);
         }
