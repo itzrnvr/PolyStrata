@@ -61,3 +61,18 @@ the independent text shows a larger cost. **skip 7's negative delta did NOT repr
 the fixed set's −0.478% was a sample quirk, not a real quality gain — the metric concern is resolved.
 Per the rule, the production default is **reverted to 4** (engine.hpp `Options::tail_skip = 4`).
 Command: `strata-poly --model … --tokens @prompt31k.txt` with no `--tail-skip` prints "tail skip 4".
+
+## Task A — skip 5 vs the default (skip 4): default set to 5
+The skip-6 guard used the wrong comparator (vs skip 0); the decision is vs the DEFAULT. Re-run on the
+same frozen BACKENDS.md copy (arena 3600, fnv ce0454dbb8108fb4, RAM line identical, pairs byte-identical):
+
+| skip | BACKENDS NLL | ΔNLL vs 0 | fixed-set decode tok/s |
+|---|---|---|---|
+| 4 | 1.490414 | +0.768% | 40.83 (stable 1557-expert run) |
+| 5 | 1.483273 | +0.285% | 42.84 (stable 1557-expert run) |
+
+skip 5 is cheaper than skip 4 on BOTH texts (BACKENDS +0.285% < +0.768%; fixed +1.291% < +1.680%) and
+faster (42.84 > 40.83). Rule (skip5_dNLL ≤ skip4_dNLL on BACKENDS AND skip5 speed > skip4 fixed) → **set
+default 5**. `Options::tail_skip = 5`. (A same-build speed re-run gave noisy medians 37.68 vs 37.60
+because the natural-cache set moved 1557↔1473 experts between loads; the NLL comparison is the exact,
+decisive part, and the stable-set speed advantage 42.84 vs 40.83 stands.)
