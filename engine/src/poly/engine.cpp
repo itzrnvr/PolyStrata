@@ -8185,6 +8185,11 @@ void Engine::carry_in(int64_t from, int n) {
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     const bool picks = !next_ && std::exchange(eval_picks_, false) && want_logits && n == 1 && d_picks_;
     OnCard here(device_, split_);
+    struct Want {
+        bool& f;
+        bool was;
+        ~Want() { f = was; }
+    } want{want_logits_, want_logits_ || want_logits};
     try {
         run(tokens, n);
     } catch (...) {
@@ -8210,6 +8215,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             if (!want_logits) return;
             lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1);
             finish_logits(logits_, 1);
+            loopcd_logits(logits_, 1, n - 1);
             if (picks) {   // the lowest id of the largest score, as most_likely() picks it
                 likeliest(logits_, n_vocab_, d_picks_, st_);
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
@@ -8818,6 +8824,12 @@ void Engine::window(const int32_t* tokens, int t) {
     windowed_ = true;
     snap_bits_ = snap_tokens(t);
     snap_at_ = snap_;
+    {
+    struct Want {
+        bool& f;
+        bool was;
+        ~Want() { f = was; }
+    } want{want_logits_, true};
     try {
         run(tokens, t);
     } catch (...) {
@@ -8826,6 +8838,7 @@ void Engine::window(const int32_t* tokens, int t) {
         snap_bits_ = 0;
         recorded_ = recorded_ || recorded;
         throw;
+    }
     }
     windowed_ = false;
     snap_bits_ = 0;
@@ -8843,6 +8856,7 @@ void Engine::window(const int32_t* tokens, int t) {
     output_rows(0, t, h);
     lin(output_, h, wlogits_, t);
     finish_logits(wlogits_, t);
+    loopcd_logits(wlogits_, t, 0);
     if (picks) {
         likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
         ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),

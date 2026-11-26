@@ -131,6 +131,13 @@ struct Options {
     std::string attn_requant;     ///< Inkling 2: its attention's six matrices quantized again to this type at load
                                   ///< (q4_0, q5_0, q5_k, q6_k or iq4_nl; --attn-requant); empty: the file's types
     bool loop_bf16 = false;       ///< Inkling 2: its loop controllers' matrices in BF16, not the file's F32 (--loop-bf16)
+    // LoopCD (Inkling 2's looped core, LOOPCD.md): --loopcd off|hidden|logits|adaptive over STRATA_LOOPCD, with
+    // --loopcd-w (w, or the adaptive form's w_max) and --loopcd-pass (the reference pass, 1-based).  Off by default.
+    int passes = 0;               ///< --passes: fewer passes of Inkling 2's looped core than the file's loop.count
+                                  ///< (2..count); 0: the file's.  The caches and the visit graph are sized from it.
+    std::string loopcd;           ///< --loopcd: empty leaves STRATA_LOOPCD's value
+    float loopcd_w = -1.f;        ///< --loopcd-w; below 0: STRATA_LOOPCD_W's value (0.5)
+    int loopcd_pass = 0;          ///< --loopcd-pass; 0: STRATA_LOOPCD_PASS's value (1)
     int prompt_int8 = -1;         ///< Inkling 2: its prompt products on the int8 tensor cores, as on Ampere, on Turing and
                                   ///< AMD's RDNA3 / RDNA4 (gemm_iq_i8_turing()); -1: the default (Turing off, AMD on);
                                   ///< 1: --prompt-int8; 0: --no-prompt-int8, the halves and BLAS
@@ -606,6 +613,14 @@ protected:
     virtual bool router_bf16() const { return false; }
     /// What is done to `rows` rows of logits on the card before they are copied out.
     virtual void finish_logits(float* logits, int rows) { (void) logits, (void) rows; }
+    /// LoopCD's logits contrast, run after finish_logits() on the very rows that call made: z += w * (z - z_1),
+    /// z_1 from the reference pass.  A no-op for every architecture that has no contrast.
+    virtual void loopcd_logits(float* logits, int rows, int h_first) {
+        (void) logits, (void) rows, (void) h_first;
+    }
+    /// Whether the call under way computes logits at its end: a prompt's rows do not, a decode's and a window's do.
+    /// An architecture that runs extra work only for logits (Inkling 2's LoopCD coda) reads it.
+    bool logits_wanted() const { return want_logits_; }
     /// What a token's embedding is multiplied by on its way in.
     virtual float embed_scale() const { return 1.f; }
     /// What a sequence has beside its recurrent state and its rows, in bytes: it is saved and brought back with
@@ -1012,6 +1027,7 @@ protected:
     int n_expert_ = 0, n_used_ = 0, n_ff_exp_ = 0, n_ff_shexp_ = 0, n_moe_ = 0;
     int rows_ = 1;            ///< tokens the scratch is sized for
     int read_rows_ = 1;       ///< the most tokens read() takes
+    bool want_logits_ = false;   ///< the call under way computes logits (logits_wanted())
     // read()'s calls between two layers: r_ holds two calls' rows, and with more calls than that the others'
     // wait in host memory, copied out and in beside the card's work on the call between
     struct Call {

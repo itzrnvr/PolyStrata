@@ -1,4 +1,4 @@
-// src/poly/main.cpp - strata-poly: GLM 5.3 Flash from its GGUF.
+﻿// src/poly/main.cpp - strata-poly: GLM 5.3 Flash from its GGUF.
 //
 //   strata-poly --model M.gguf --tokens 1,2,3 [--max-new N]   one prompt; prints the generated ids
 //   strata-poly --model M.gguf --serve                        the line protocol serve/server.py speaks
@@ -8,6 +8,7 @@
 #include "conversations.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
+#include "loopcd.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -1839,6 +1840,44 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     return 0;
 }
 
+// -log softmax(z)[id] of one row of scores, the log-sum-exp in double.
+double nll_row(const float* z, int n, int32_t id) {
+    float top = -INFINITY;
+    for (int i = 0; i < n; ++i) top = std::max(top, z[i]);
+    if (!std::isfinite(top)) throw std::runtime_error("a row of scores is not finite");
+    double sum = 0;
+    for (int i = 0; i < n; ++i) sum += std::exp((double) z[i] - (double) top);
+    return (double) top + std::log(sum) - (double) z[(size_t) id];
+}
+
+// --score-ids: the --tokens prompt read as once() reads it, then these ids teacher-forced one at a time: the mean
+// negative log probability each one got from the scores before it, and the perplexity over them.  LoopCD's quality
+// comparison is the same prompt and the same scored ids under two --loopcd settings (LOOPCD.md); the ids are the
+// text tokenized elsewhere, since this CLI has no tokenizer (as poly_logits_dump).
+int score(Session& ss, const std::vector<int32_t>& ids, const std::vector<int32_t>& scored) {
+    strata::poly::Engine& e = ss.engine;
+    for (const int32_t t : scored)
+        if (t < 0 || t >= e.n_vocab()) throw std::runtime_error("--score-ids has a token id outside the vocabulary");
+    if (ids.empty()) throw std::runtime_error("--score-ids needs a --tokens prompt");
+    e.reset();
+    for (size_t i = 0; i + 1 < ids.size();) {   // the prompt: all but its last token in reads, then the last alone
+        const int m = (int) std::min(ids.size() - 1 - i, (size_t) e.max_read());
+        e.read(ids.data() + i, m);
+        i += (size_t) m;
+    }
+    e.end_read();
+    e.eval(&ids.back(), 1, true);
+    double sum = 0;
+    for (size_t k = 0; k < scored.size(); ++k) {
+        sum += nll_row(e.logits(), e.n_vocab(), scored[k]);
+        if (k + 1 < scored.size()) e.eval(&scored[k], 1, true);
+    }
+    const double mean = sum / (double) scored.size();
+    std::printf("score: %zu ids, mean NLL %.6f nats, perplexity %.4f\n", scored.size(), mean, std::exp(mean));
+    std::fprintf(stderr, "scored %zu ids, mean NLL %.6f nats, perplexity %.4f\n", scored.size(), mean, std::exp(mean));
+    return 0;
+}
+
 // --check-batch K: K prompts, the --tokens one without its first 0, 1, ... K-1 tokens, each answered greedily on
 // its own and then all of them together in their own sequences (Engine::step()).  With --check-stagger the
 // sequences differ in all but the model: sequence j's prompt is the first n >> 3 (K - 1 - j) tokens of --tokens' n
@@ -2097,6 +2136,18 @@ void usage() {
                  "                         q5_0, q4_0 or iq4_nl) at load: fewer bytes a token, and the answers move\n"
                  "                         a little (default: the file's types; setup gives an 8 GB card q5_k); off\n"
                  "                         or none says the default (the last --attn-requant counts)\n"
+                 "  --passes N             Inkling 2's looped core runs N passes, 2..the file's count (fewer passes:\n"
+                 "                         the caches shrink with it; a draft model needs the file's count)\n"
+                 "  --score-ids ID,ID,...  after the --tokens prompt, teacher-force these ids and print their mean\n"
+                 "                         NLL and perplexity (no generation): the same ids under two --loopcd\n"
+                 "                         settings are LoopCD's quality comparison (LOOPCD.md)\n"
+                 "  --loopcd MODE          Inkling 2's looped core: contrast the last pass of the core against\n"
+                 "                         an earlier one (LoopCD, LOOPCD.md): off (the default), hidden, logits or\n"
+                 "                         adaptive.  logits and adaptive run the coda once more on the earlier\n"
+                 "                         pass's state: slower a token, and the scores are sharpened\n"
+                 "  --loopcd-w W           the contrast's weight, finite 0..4 (default 0.5); 0 leaves the scores\n"
+                 "                         bit-identical; adaptive reads it as w_max\n"
+                 "  --loopcd-pass N        the pass contrasted against, 1-based (default 1, the core's first)\n"
                  "  --loop-bf16            Inkling 2: its loop controllers' matrices in BF16, not F32;\n"
                  "                         --no-loop-bf16 says the default (F32; the last one counts)\n"
                  "  --prompt-int8          Inkling 2 on an RTX 20 (Turing): its prompt products on the int8 tensor\n"
@@ -2171,13 +2222,14 @@ int main(int argc, char** argv) {
     Options o;
     CacheFlags cache;
     Sampling s;
+    strata::poly::LoopCdOpts loopcd_check;   // --loopcd's values, checked as they are parsed
     bool want_serve = false;
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
     std::string images, pinned, pin_dir;
-    std::vector<int32_t> ids, eos, follow;
-    std::string score_set_path, score_out_path;
+    std::vector<int32_t> ids, eos, follow, score_ids;   // --score-ids: teacher-forced, not generated
+    std::string score_set_path, score_out_path;         // --score-set: the batch scorer's
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> const char* {
@@ -2242,6 +2294,19 @@ int main(int argc, char** argv) {
             std::string t = val(), low = t;
             for (char& c : low) c = (char) std::tolower((unsigned char) c);
             o.attn_requant = (low == "off" || low == "none") ? std::string() : t;
+        }
+        else if (a == "--passes") o.passes = std::atoi(val());
+        else if (a == "--score-ids") {
+            const std::string v = val();
+            if (!parse_ids(v.c_str(), score_ids)) throw std::runtime_error("--score-ids is not a list of token ids");
+        }
+        // LoopCD's three: checked here, so a bad value fails before a model is opened (LoopCdOpts in loopcd.hpp)
+        else if (a == "--loopcd" || a == "--loopcd-w" || a == "--loopcd-pass") {
+            const char* v = val();
+            if (!strata::poly::loopcd_cli(a.c_str(), v, loopcd_check)) throw std::runtime_error("bad LoopCD option");
+            if (a == "--loopcd") o.loopcd = v;
+            else if (a == "--loopcd-w") o.loopcd_w = (float) std::atof(v);
+            else o.loopcd_pass = std::atoi(v);
         }
         else if (a == "--loop-bf16") o.loop_bf16 = true;
         else if (a == "--no-loop-bf16") o.loop_bf16 = false;
@@ -2427,7 +2492,8 @@ int main(int argc, char** argv) {
                 if (!wrong.empty()) throw std::runtime_error(wrong);
             }
             if (!follow.empty()) ss.follow = &follow;
-            rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs);
+            rc = score_ids.empty() ? once(ss, ids, pictures, image_pad, max_new, s, top_probs)
+                                   : score(ss, ids, score_ids);
         }
         engine.save_profile();
         // with the catch below and on_terminate(), every way out the engine takes itself leaves a last line: a log
