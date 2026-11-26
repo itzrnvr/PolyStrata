@@ -2799,8 +2799,15 @@ void Inkling2::zha_alloc(int slot, int il, int pass) {
     S.zrefs = (float*) dmalloc(refs * sizeof(float), "the index");
     ck(cudaMemcpy(S.zrefs, zha_refs_.data() + k * refs, refs * sizeof(float), cudaMemcpyHostToDevice), "the index");
     if (zcap0_ == 0) {   // the summaries' room grows with the context where VRAM can come from the expert cache
-        zgrow_ = vmm_ && !pool_on_ && !freeze_experts_ && env_num("STRATA_INK_ZHA_GROW", 1) != 0;
+        // Long contexts pre-allocate the summaries at load: growing them mid-answer unmaps expert-cache pages while a
+        // CPU-expert worker can still hold a model file view (mirror/pool absent), an intermittent host access violation
+        // (ZHA_CRASH.md).  Growth stays for short contexts, where the room is small and the race has not been seen.
+        const bool grow_asked = env_num("STRATA_INK_ZHA_GROW", 1) != 0;
+        zgrow_ = vmm_ && !pool_on_ && !freeze_experts_ && grow_asked && opt_.max_context <= 65536;
         zcap0_ = zgrow_ ? std::min(zha_max_chunks_, 1024) : zha_max_chunks_;   // 64K tokens first
+        if (grow_asked && !zgrow_ && opt_.max_context > 65536)
+            std::fprintf(stderr, "strata-poly: ZHA summaries pre-allocated for the %d-token context (growth off by "
+                         "construction: mid-answer growth can unmap a file view a CPU expert still reads)\n", opt_.max_context);
     }
     S.zcap = 0;
     S.zbuilt = 0;

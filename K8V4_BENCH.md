@@ -41,6 +41,16 @@ accuracy cost of 15 levels per 32 values accumulated over the whole 31K history 
 not preserve greedy text either. More scale granularity does not fix it; an f16 tail of recent tokens
 cannot either (the error is from the full history). The per-32 implementation was verified correct.
 **The 46.2 tok/s figure is withdrawn** (it was a non-frozen tail-skip-4 run, not reproduced under the
-clean frozen protocol). The quality deliverable is teacher-forced NLL (q8 vs K8V4, same pinned split)
-via `tools/force_check.py` (STRATA_FOLLOW + STRATA_FOLLOW_LOGPOS); pending the custom inkling2 tokenizer
-ids. Flag stays off by default; acceptable if NLL delta ≲ 1–2% with coherent text.
+clean frozen protocol).
+
+### NLL gate — pending (scoring-path blockers in this build)
+The deliverable is teacher-forced NLL (q8 vs K8V4, same pinned split) on the fixed human-text set
+`D:\PolyStrata\terminal\fixed_set.json` (26 items, 3328 scored continuation tokens; README+DETAILS+MODELS
+prose), via `mean_cont_nll = (nll_full*(P+C) - nll_prompt*P)/C`. Attempted with `tools/force_check.py`:
+- `score --path prompt` (STRATA_LOGPOS, full-precision logp(forced)) adds `--short-read`, which this
+  build's `--serve` parser rejects ("unknown option --short-read") → engine prints usage, exits.
+- `score --path decode` (STRATA_FOLLOW + STRATA_FOLLOW_LOGPOS) did not force the continuation in this
+  build's serve decode loop ("122 differ from the forced continuation", "0 positions scored").
+The TSV `lp_t` column IS exact logp(forced) (NLL-capable, not top-2-limited); the blocker is driving the
+scoring path, not the precision. A working `--score-ids`/prompt-logpos path is needed to close the gate.
+Flag stays **off by default** until the NLL delta is measured (acceptable if ≲1–2% with coherent text).
