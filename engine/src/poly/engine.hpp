@@ -120,9 +120,11 @@ struct Options {
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
-    int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
+    int tail_skip = 4;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
-                                  ///< STRATA_ROUTE_TAIL_SKIP); 0: none is
+                                  ///< STRATA_ROUTE_TAIL_SKIP); 0: none is.  Default 4: skip 6 looked better on the
+                                  ///< 8-item fixed set (+0.12% NLL) but failed an independent BACKENDS.md guard
+                                  ///< (+0.677% > 0.5% bar); see TAILSKIP_BENCH.md.
     int route_top = 0;            ///< a token's routed experts from this place on (the router's first choice is 0) are
                                   ///< left out, in VRAM or not, where the host routes (--route-top); 0: none is
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under

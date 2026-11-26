@@ -41,3 +41,23 @@ the non-monotonic speed and skip 7's negative ΔNLL are flagged rather than smoo
   (mapped-files vs RAM-pool), not sampling noise.
 - The frozen pin (`STRATA_GPU_EXPERTS=1200`) is kept for NLL reproducibility only; it caps the cache at
   3.6 GiB and is NOT used for speed (natural cache fills 1557 experts / 4.6 GiB, ~41 tok/s baseline).
+
+## Independent guard (second held-out set) — skip 6 REJECTED, default stays 4
+The 8-item fixed set is one narrow sample. A second set was built from `docs/BACKENDS.md` (68,286 tokens;
+NOT in the fixed set's source list README/DETAILS/MODELS): 8 items × (4096 prompt + 128 cont), 1024
+scored. Same protocol: frozen profile copy, `STRATA_GPU_ARENA=3600`, set fnv `ce0454dbb8108fb4` (1181
+experts) every arm, RAM line identical ("mapped files"), skip-6 pair byte-identical (sha c0f5cb260c245eca).
+Pre-stated rule: land skip 6 only if ΔNLL vs skip 0 < +0.5% AND skip 7's negative delta does not reproduce.
+
+| skip | NLL (BACKENDS.md) | ppl | ΔNLL vs 0 |
+|---|---|---|---|
+| 0 | 1.479059 | 4.3888 | +0.000% |
+| 4 | 1.490414 | 4.4389 | +0.768% |
+| 6 | 1.489068 | 4.4330 | **+0.677%** |
+| 7 | 1.479420 | 4.3904 | +0.024% |
+
+**Result: skip 6 FAILS** (+0.677% > +0.5% bar). The fixed set's +0.12% for skip 6 was sample-specific;
+the independent text shows a larger cost. **skip 7's negative delta did NOT reproduce** (+0.024%, ≈0):
+the fixed set's −0.478% was a sample quirk, not a real quality gain — the metric concern is resolved.
+Per the rule, the production default is **reverted to 4** (engine.hpp `Options::tail_skip = 4`).
+Command: `strata-poly --model … --tokens @prompt31k.txt` with no `--tail-skip` prints "tail skip 4".
