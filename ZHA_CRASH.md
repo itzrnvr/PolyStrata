@@ -63,7 +63,9 @@ mid-request unmap mutator is unidentified.
 pre-allocates the full summary room at load when `max_context > 65536`, logged ("ZHA summaries
 pre-allocated… growth off by construction"). Removes the mid-answer growth trigger from the default
 long-context path — no env var the user must know. Growth stays for ≤64K. Cost: summaries hold VRAM at
-load (250K prefill 869 vs 961 tok/s). 250K default proof pending GPU availability.
+load (250K prefill 869 vs 961 tok/s with growth). **Proven at defaults (no env workaround): 249,626
+tokens, 851.8 prefill / 31.9 decode, 256 generated, drafts accepted 19 of 30, 6997 MiB, no ERR** —
+the log shows "ZHA summaries pre-allocated for the 262144-token context (growth off by construction…)".
 
 **Outcome a (close the race, future):** instrument `UnmapViewOfFile`/`cuMemUnmap`/`VirtualFree` callers
 with a worker-idle check, or refcount the file view per in-flight worker, or re-resolve the worker's
