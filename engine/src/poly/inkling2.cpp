@@ -302,14 +302,6 @@ void Inkling2::load_geometry() {
         std::fprintf(stderr, "strata-poly: STRATA_KV_K8V4: %s\n",
                      kvv4_ ? "values 4-bit per token, keys Q8_0" : "unchanged (the cache is not q8_0)");
     }
-    // STRATA_KV_K8V4=1, with --kv q8_0: the values are 4-bit per token (a head's largest magnitude over 7, a half
-    // scale a head), the keys stay Q8_0.  K8V4 (KIVI / QServe W4A8KV4): the value cache halves, ~25% less KV VRAM.
-    // Opt-in, off by default; the value kernels read the nibbles by lane_q4().
-    if (const char* e = std::getenv("STRATA_KV_K8V4"); e && std::atoi(e) != 0) {
-        kvv4_ = kvq8_;
-        std::fprintf(stderr, "strata-poly: STRATA_KV_K8V4: %s\n",
-                     kvv4_ ? "values 4-bit per token, keys Q8_0" : "unchanged (the cache is not q8_0)");
-    }
     // STRATA_KV_INT8=1 (the name of Kolibri's opt-in and of our first engine's), with --kv q8_0: a decoded token (a
     // call of one row, or a window's guesses; never a prompt's rows) of a full layer that reads 32,768 keys or more
     // takes its scores by __dp4a, its queries quantized to Q8_0 codes too (InkAttn::int8_dot).  Opt-in: other bits.
@@ -1885,7 +1877,6 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
             c.kv8 = kv8_;
             c.kvq8 = kvq8_;
             c.kvv4 = kvv4_;
-            c.kvv4 = kvv4_;
 #if !defined(STRATA_GPU_METAL)
             if (rows_launch) {   // all of step()'s rows in one launch, from row 0's, positions from at_
                 InkQkvRows r;
@@ -1937,7 +1928,6 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
         c.kv8 = kv8_;
         c.kvq8 = kvq8_;
         c.kvv4 = kvv4_;
-        c.kvv4 = kvv4_;
         ink::zha_debug_sync(st_, "qkv_gemm", pos_, n, 0, 0);
         ink_qkv_win(c, n, snap_bits_ ? snap_of(past_k(S)) : nullptr, snap_bits_ ? snap_of(past_v(S)) : nullptr, rec_n_,
                     snap_bits_, st_);
@@ -1982,7 +1972,6 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
         c.kv8 = kv8_;
         c.kvq8 = kvq8_;
         c.kvv4 = kvv4_;
-        c.kvv4 = kvv4_;
         ink_clips(c, st_);
     }
     }   // part 1
@@ -2020,7 +2009,6 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
     a.gate = gate_;   // the output gate in the join's launch, or the flash kernel's
     a.kv8 = kv8_;
     a.kvq8 = kvq8_;
-    a.kvv4 = kvv4_;
     a.kvv4 = kvv4_;
     // STRATA_KV_INT8 for decode only: a token alone or a window's (guessed tokens checked), not a prompt's rows,
     // which a chunk of fewer than kStageRows also brings here (a short turn, the end of a long prompt)
@@ -2083,15 +2071,19 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
         bias.n_rel = n_rel_;
         bias.extent = B.extent;
         ck(cudaMemsetAsync(zeros_, 0, (size_t) n_head_ * sizeof(float), cs(st_)), "attention");
-        // a Q8_0 cache: a row's codes, then its scales (Kvq8::ss), the products reading rows dequantized into kvw_
-        const size_t row = kv_row(), codes = (size_t) n_kv_ * head_dim_;
-        const auto q8 = [&](const uint16_t* c) {
-            return kvq8_ ? Kvq8{(const int8_t*) c, (const uint16_t*) ((const uint8_t*) c + codes), row, row / 2}
+        // a Q8_0 cache: a row's codes, then its scales (Kvq8::ss), the products reading rows dequantized into kvw_.
+        // K8V4 values are a shorter row (nibbles + a half scale a head): their own stride, code bytes and scale stride.
+        const size_t krow = kv_row(), vrow = kv_row_v(), kcodes = (size_t) n_kv_ * head_dim_;
+        const size_t vcodes = kvv4_ ? (size_t) n_kv_ * head_dim_ / 2 : kcodes;
+        const auto q8 = [&](const uint16_t* c, size_t row, size_t codebytes, size_t ss, bool v4) {
+            return kvq8_ ? Kvq8{(const int8_t*) c, (const uint16_t*) ((const uint8_t*) c + codebytes), row, ss, v4}
                          : Kvq8{};
         };
         uint16_t* kw = kvq8_ ? (uint16_t*) kvw_ : nullptr;
         attend_batch(blas_, q_, kvq8_ ? nullptr : S.keys, kvq8_ ? nullptr : S.vals, pos_, n, score_, score_n_, awork_,
-                     att_, head_dim_, n_head_, n_kv_, a.scale, st_, a.window, a.ring, false, q8(S.keys), q8(S.vals),
+                     att_, head_dim_, n_head_, n_kv_, a.scale, st_, a.window, a.ring, false,
+                     q8(S.keys, krow, kcodes, krow / 32, false),
+                     q8(S.vals, vrow, vcodes, kvv4_ ? (size_t) n_kv_ : vrow / 32, kvv4_),
                      kw, kw ? kw + kvw_halves_ : nullptr, kvw_halves_, zeros_, nullptr, &bias);
         ink_mul_sigmoid(att_, gate_, (size_t) n * hq, st_);
     } else {

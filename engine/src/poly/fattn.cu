@@ -146,15 +146,19 @@ void ck(const char* what) {
 // through it
 __global__ void dequant_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
                                const half* __restrict__ f16, half* __restrict__ out, int width, long long row,
-                               int valid, size_t rs) {
+                               int valid, size_t rs, size_t ss, int dim, bool v4) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
     const int r = blockIdx.y;
     half x = __float2half(0.0f);
     if (r < valid) {
         const size_t at = size_t(row + r) * rs;   // rs: a row's values in the cache (Kvq8::rs), a multiple of 32
-        x = f16 ? f16[at + i]
-                : __float2half((float) codes[at + i] * __half2float(__ushort_as_half(scales[at / 32 + i / 32])));
+        if (f16) x = f16[at + i];
+        else if (v4) {   // K8V4: a nibble a value (code - 7), a half scale a head (ss = kv_heads a row)
+            const uint8_t b = (uint8_t) codes[at + i / 2];
+            const int q = (b >> (4 * (i & 1))) & 15;
+            x = __float2half((float) (q - 7) * __half2float(__ushort_as_half(scales[size_t(row + r) * ss + i / dim])));
+        } else x = __float2half((float) codes[at + i] * __half2float(__ushort_as_half(scales[at / 32 + i / 32])));
     }
     out[size_t(r) * width + i] = x;
 }
@@ -226,9 +230,11 @@ bool run(const float* q, Kvq8 kq8, Kvq8 vq8, const half* keys, const half* vals,
             kb = keys, vb = vals;
         } else {
             dequant_kernel<<<dim3(grid(width, 256), nk), 256, 0, s>>>(kq8.codes, kq8.scales, keys, kw, width, k0,
-                                                                      (int) m, kq8.rs ? kq8.rs : size_t(width));
+                                                                      (int) m, kq8.rs ? kq8.rs : size_t(width),
+                                                                      kq8.ss ? kq8.ss : (kq8.rs ? kq8.rs : size_t(width)) / 32, dim, kq8.v4);
             dequant_kernel<<<dim3(grid(width, 256), nk), 256, 0, s>>>(vq8.codes, vq8.scales, vals, vw, width, k0,
-                                                                      (int) m, vq8.rs ? vq8.rs : size_t(width));
+                                                                      (int) m, vq8.rs ? vq8.rs : size_t(width),
+                                                                      vq8.ss ? vq8.ss : (vq8.rs ? vq8.rs : size_t(width)) / 32, dim, vq8.v4);
         }
         if (last) kv_max_kernel<kCols1><<<grid(tiles, 128), 128, 0, s>>>(kv_max, tiles, n, delta, nk, S.nbatch_fa);
         float* dst = b == 0 ? out : part;

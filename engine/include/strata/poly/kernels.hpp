@@ -400,6 +400,7 @@ struct Kvq8 {
     const uint16_t* scales = nullptr;
     size_t rs = 0;
     size_t ss = 0;
+    bool v4 = false;   ///< K8V4 values: 4-bit nibbles (2 a byte, code-7) + a half scale a head (ss = kv_heads), not Q8_0
 };
 
 /// Causal attention for the tokens from position `pos`: token t attends the rows 0 to pos + t, or with `window`
