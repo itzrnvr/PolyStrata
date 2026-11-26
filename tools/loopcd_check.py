@@ -19,6 +19,7 @@ Exit 0 when the check passes, 1 when it fails.  Usage:
     python tools/loopcd_check.py --mode logits --prefix runs/logits4
 """
 import argparse
+import math
 import struct
 import sys
 
@@ -34,6 +35,13 @@ def load(path):
 def f32(x):
     """The nearest float32, as the C side stores it."""
     return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def fused(w, s, b):
+    """fmaf(w, s - b, s): the difference and the weight as float32, the product and the sum rounded once, as the
+    kernel's fmaf does.  A host recompute that rounds the product and then the sum differs by up to one ulp, which
+    is why the check must use this form and the float32 weight (0.4f, not 0.4)."""
+    return f32(math.fma(f32(w), f32(f32(s) - f32(b)), f32(s)))
 
 
 def main():
@@ -60,7 +68,7 @@ def main():
         # what hidden mode must have written, in float32 arithmetic: fmaf(w, s - b, s) rounds the product and the
         # sum once, so the tensor cores' result is not bit-equal to a multiply then an add in double; this compares
         # against the same single-rounded form the kernel uses.
-        want = [f32(hr[i] + f32(a.w * f32(hr[i] - h1[i]))) for i in range(n)]
+        want = [fused(a.w, hr[i], h1[i]) for i in range(n)]
         worst = 0.0
         bad = 0
         for i in range(n):
