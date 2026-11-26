@@ -295,6 +295,21 @@ void Inkling2::load_geometry() {
 #if defined(STRATA_GPU_METAL)
     need(!kvq8_, "--kv q8_0 has no Metal kernels for Inkling 2 yet");
 #endif
+    // STRATA_KV_K8V4=1, with --kv q8_0: the values are 4-bit per token (a head's largest magnitude over 7), the keys
+    // stay Q8_0.  K8V4 (KIVI / QServe W4A8KV4): the value cache halves, ~25% less KV VRAM.  Opt-in, off by default.
+    if (const char* e = std::getenv("STRATA_KV_K8V4"); e && std::atoi(e) != 0) {
+        kvv4_ = kvq8_;
+        std::fprintf(stderr, "strata-poly: STRATA_KV_K8V4: %s\n",
+                     kvv4_ ? "values 4-bit per token, keys Q8_0" : "unchanged (the cache is not q8_0)");
+    }
+    // STRATA_KV_K8V4=1, with --kv q8_0: the values are 4-bit per token (a head's largest magnitude over 7, a half
+    // scale a head), the keys stay Q8_0.  K8V4 (KIVI / QServe W4A8KV4): the value cache halves, ~25% less KV VRAM.
+    // Opt-in, off by default; the value kernels read the nibbles by lane_q4().
+    if (const char* e = std::getenv("STRATA_KV_K8V4"); e && std::atoi(e) != 0) {
+        kvv4_ = kvq8_;
+        std::fprintf(stderr, "strata-poly: STRATA_KV_K8V4: %s\n",
+                     kvv4_ ? "values 4-bit per token, keys Q8_0" : "unchanged (the cache is not q8_0)");
+    }
     // STRATA_KV_INT8=1 (the name of Kolibri's opt-in and of our first engine's), with --kv q8_0: a decoded token (a
     // call of one row, or a window's guesses; never a prompt's rows) of a full layer that reads 32,768 keys or more
     // takes its scores by __dp4a, its queries quantized to Q8_0 codes too (InkAttn::int8_dot).  Opt-in: other bits.
@@ -1004,7 +1019,7 @@ int Inkling2::widest() const { return std::max(n_head_ * head_dim_, 2 * n_embd_)
 void Inkling2::alloc_caches() {
     ring_ = std::min(opt_.max_context, window_ + rows_);
     keep_ = std::min(window_, ring_);
-    const size_t row = kv_row();
+    const size_t row = kv_row(), vrow = kv_row_v();
     float* st = state_;
     if (zha_on_ && zs_.size() != slots_.size()) zs_.assign(slots_.size(), ZSlot{});
     for (Slot& s : slots_) {
@@ -1013,14 +1028,14 @@ void Inkling2::alloc_caches() {
         st += past_floats();
         if (blocks_[(size_t) s.il].swa) {
             s.keys = (uint16_t*) seq_alloc((size_t) ring_ * row, "the attention cache");
-            s.vals = (uint16_t*) seq_alloc((size_t) ring_ * row, "the attention cache");
+            s.vals = (uint16_t*) seq_alloc((size_t) ring_ * vrow, "the attention cache");
         } else if (zha_on_) {   // the index's: leaves in RAM, the ring and the summaries in VRAM
             const int i = (int) (&s - slots_.data()), core = core_end_ - core_start_;
             s.keys = s.vals = nullptr;
             zha_alloc(i, s.il, i < n_layer_ ? 0 : 1 + (i - n_layer_) / core);
         } else {
             s.keys = (uint16_t*) kv_alloc(row, 1);
-            s.vals = (uint16_t*) kv_alloc(row, 1);
+            s.vals = (uint16_t*) kv_alloc(vrow, 1);
         }
     }
 }
@@ -1867,6 +1882,8 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
             c.ring = B.swa ? ring_ : 0;
             c.kv8 = kv8_;
             c.kvq8 = kvq8_;
+            c.kvv4 = kvv4_;
+            c.kvv4 = kvv4_;
 #if !defined(STRATA_GPU_METAL)
             if (rows_launch) {   // all of step()'s rows in one launch, from row 0's, positions from at_
                 InkQkvRows r;
@@ -1917,6 +1934,8 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
         c.ring = B.swa ? ring_ : 0;
         c.kv8 = kv8_;
         c.kvq8 = kvq8_;
+        c.kvv4 = kvv4_;
+        c.kvv4 = kvv4_;
         ink_qkv_win(c, n, snap_bits_ ? snap_of(past_k(S)) : nullptr, snap_bits_ ? snap_of(past_v(S)) : nullptr, rec_n_,
                     snap_bits_, st_);
     } else {
@@ -1957,6 +1976,8 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
         c.ring = B.swa ? ring_ : 0;
         c.kv8 = kv8_;
         c.kvq8 = kvq8_;
+        c.kvv4 = kvv4_;
+        c.kvv4 = kvv4_;
         ink_clips(c, st_);
     }
     }   // part 1
@@ -1994,6 +2015,8 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
     a.gate = gate_;   // the output gate in the join's launch, or the flash kernel's
     a.kv8 = kv8_;
     a.kvq8 = kvq8_;
+    a.kvv4 = kvv4_;
+    a.kvv4 = kvv4_;
     // STRATA_KV_INT8 for decode only: a token alone or a window's (guessed tokens checked), not a prompt's rows,
     // which a chunk of fewer than kStageRows also brings here (a short turn, the end of a long prompt)
     a.int8_dot = int8_dot_ && (n == 1 || windowed_);
@@ -2515,10 +2538,10 @@ void Inkling2::window_runs(int64_t pos, F&& f) const {
 
 // What the window slots have of the sequence: the rows the next token attends, keys then values.
 size_t Inkling2::extra_bytes() const {
-    const size_t row = kv_row();
+    const size_t row = kv_row(), vrow = kv_row_v();
     size_t n = 0;
     for (const Slot& s : slots_) n += blocks_[(size_t) s.il].swa ? 1 : 0;
-    return n * 2 * (size_t) keep_ * row;
+    return n * (size_t) keep_ * (row + vrow);
 }
 
 // On a layer split the next card goes on from these and r_: what crosses is the stream, the four blocks' starts the
@@ -2545,7 +2568,7 @@ void Inkling2::save_run(int il, int64_t pos, uint8_t* dst) { save_slots(il, pass
 // A layer's slots (pass < 0), or its slot of that pass: each one's convolution inputs at their place in the state,
 // and a window slot's rows behind the state, after the window slots before it.
 void Inkling2::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
-    const size_t row = kv_row(), whole = 2 * (size_t) keep_ * row;
+    const size_t row = kv_row(), vrow = kv_row_v(), whole = (size_t) keep_ * (row + vrow);
     const Slot* only = pass < 0 ? nullptr : &slots_[(size_t) slot_of(il, pass)];
     size_t rings = 0;
     for (const Slot& s : slots_) {
@@ -2556,14 +2579,18 @@ void Inkling2::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
                "save state");
             if (swa) {
                 uint8_t* out = dst + state_n_ * sizeof(float) + rings * whole;
-                for (const uint16_t* cache : {s.keys, s.vals}) {
-                    std::memset(out, 0, (size_t) keep_ * row);   // the places of positions before the start
+                const uint16_t* caches[2] = {s.keys, s.vals};
+                const size_t rows[2] = {row, vrow};
+                for (int c = 0; c < 2; ++c) {
+                    const uint16_t* cache = caches[c];
+                    const size_t r = rows[c];
+                    std::memset(out, 0, (size_t) keep_ * r);   // the places of positions before the start
                     window_runs(pos, [&](size_t place, size_t at, size_t m) {
-                        ck(cudaMemcpyAsync(out + place * row, (const uint8_t*) cache + at * row, m * row,
+                        ck(cudaMemcpyAsync(out + place * r, (const uint8_t*) cache + at * r, m * r,
                                            cudaMemcpyDeviceToHost, cs(st_)),
                            "save state");
                     });
-                    out += (size_t) keep_ * row;
+                    out += (size_t) keep_ * r;
                 }
             }
         }
@@ -2572,16 +2599,20 @@ void Inkling2::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
 }
 
 void Inkling2::load_extra(const uint8_t* src, int64_t pos) {
-    const size_t row = kv_row();
+    const size_t row = kv_row(), vrow = kv_row_v();
     for (const Slot& s : slots_) {
         if (!blocks_[(size_t) s.il].swa) continue;
-        for (uint16_t* cache : {s.keys, s.vals}) {
+        const uint16_t* caches[2] = {s.keys, s.vals};
+        const size_t rows[2] = {row, vrow};
+        for (int c = 0; c < 2; ++c) {
+            uint16_t* cache = (uint16_t*) caches[c];
+            const size_t r = rows[c];
             if (cache)
                 window_runs(pos, [&](size_t place, size_t at, size_t m) {
-                    ck(cudaMemcpy((uint8_t*) cache + at * row, src + place * row, m * row, cudaMemcpyHostToDevice),
+                    ck(cudaMemcpy((uint8_t*) cache + at * r, src + place * r, m * r, cudaMemcpyHostToDevice),
                        "load state");
                 });
-            src += (size_t) keep_ * row;
+            src += (size_t) keep_ * r;
         }
     }
 }
@@ -2591,14 +2622,14 @@ void Inkling2::load_extra(const uint8_t* src, int64_t pos) {
 size_t Inkling2::card_row_bytes() const {
     size_t n = 0;
     for (const Slot& s : slots_) n += blocks_[(size_t) s.il].swa ? 0 : 1;
-    return n * 2 * (zha_on_ ? zha_leaf_codes() + zha_leaf_scales() : kv_row());
+    return n * (zha_on_ ? 2 * (zha_leaf_codes() + zha_leaf_scales()) : (kv_row() + kv_row_v()));
 }
 
 void Inkling2::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
-    const size_t row = kv_row();
+    const size_t row = kv_row(), vrow = kv_row_v();
     for (size_t i = 0; i < slots_.size() && zha_on_ && n > 0; ++i) {   // the index's leaves, keys then values
         const ZSlot& z = zs_[i];
         if (blocks_[(size_t) slots_[i].il].swa || !z.kc) continue;
@@ -2613,11 +2644,13 @@ void Inkling2::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     }
     for (const Slot& s : slots_) {
         if (blocks_[(size_t) s.il].swa || !s.keys || n == 0) continue;
-        for (const uint16_t* cache : {s.keys, s.vals}) {
-            ck(cudaMemcpy(dst, (const uint8_t*) cache + (size_t) first * row, (size_t) n * row,
+        const uint16_t* caches[2] = {s.keys, s.vals};
+        const size_t rows[2] = {row, vrow};
+        for (int c = 0; c < 2; ++c) {
+            ck(cudaMemcpy(dst, (const uint8_t*) caches[c] + (size_t) first * rows[c], (size_t) n * rows[c],
                           cudaMemcpyDeviceToHost),
                "save rows");
-            dst += (size_t) n * row;
+            dst += (size_t) n * rows[c];
         }
     }
 }
@@ -2628,7 +2661,7 @@ void Inkling2::load_card_rows(const uint8_t* src, int64_t from, int64_t count, i
     cover(first + n);
     for (ZSlot& z : zs_) z.zpos = -1;   // the index's ring and summaries again from its leaves
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
-    const size_t row = kv_row();
+    const size_t row = kv_row(), vrow = kv_row_v();
     for (size_t i = 0; i < slots_.size() && zha_on_ && n > 0; ++i) {   // the index's leaves, as save_card_rows() wrote
         ZSlot& z = zs_[i];
         if (blocks_[(size_t) slots_[i].il].swa || !z.kc) continue;
@@ -2645,11 +2678,13 @@ void Inkling2::load_card_rows(const uint8_t* src, int64_t from, int64_t count, i
     }
     for (const Slot& s : slots_) {
         if (blocks_[(size_t) s.il].swa || !s.keys || n == 0) continue;
-        for (uint16_t* cache : {s.keys, s.vals}) {
-            ck(cudaMemcpy((uint8_t*) cache + (size_t) first * row, src + (size_t) (first - from) * row,
-                          (size_t) n * row, cudaMemcpyHostToDevice),
+        const uint16_t* caches[2] = {s.keys, s.vals};
+        const size_t rows[2] = {row, vrow};
+        for (int c = 0; c < 2; ++c) {
+            ck(cudaMemcpy((uint8_t*) caches[c] + (size_t) first * rows[c], src + (size_t) (first - from) * rows[c],
+                          (size_t) n * rows[c], cudaMemcpyHostToDevice),
                "load rows");
-            src += (size_t) count * row;
+            src += (size_t) count * rows[c];
         }
     }
 }

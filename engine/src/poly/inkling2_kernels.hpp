@@ -186,6 +186,7 @@ struct InkClips {
     int ring = 0;
     bool kv8 = false;   ///< the caches are FP8 (InkAttn::kv8)
     bool kvq8 = false;  ///< the caches are Q8_0 (InkAttn::kvq8)
+    bool kvv4 = false;  ///< K8V4: the values are 4-bit per token (InkAttn::kvv4)
 };
 void ink_clips(const InkClips& c, void* stream);
 
@@ -244,6 +245,7 @@ struct InkQkv {
     int n_head = 0, n_kv = 0, dim = 0, n_rel = 0, taps = 0, ring = 0;
     bool kv8 = false;   ///< the caches are FP8 (InkAttn::kv8)
     bool kvq8 = false;  ///< the caches are Q8_0 (InkAttn::kvq8)
+    bool kvv4 = false;  ///< K8V4: the values are 4-bit per token (InkAttn::kvv4)
 };
 void ink_qkv(const InkQkv& a, void* stream);
 /// Window (2..8 contiguous rows of one sequence) fused K/V conv + snapshots + Q/K/V/R clips + KV cache store.
@@ -297,6 +299,9 @@ struct InkAttn {
     /// arithmetic, so other bits; window layers, the other tokens, the values and ink_attend_batch() ignore it.  The
     /// engine sets it for decode only (Inkling2::layer_head()).
     bool int8_dot = false;
+    /// K8V4 (STRATA_KV_K8V4, with kvq8): keys stay Q8_0, values are 4-bit per token -- a row the n_kv heads' dim
+    /// nibbles (2 values a byte), then a half scale a head (its largest magnitude over 7), ink_kvq4_row() bytes.
+    bool kvv4 = false;
 };
 void ink_attend(const InkAttn& a, void* stream);
 /// ink_attend() of a.rows tokens of different sequences: token t over keys[t] and vals[t] (a.keys and a.vals are not
@@ -333,6 +338,8 @@ int ink_flash_tokens(const InkAttn& a);
 inline size_t ink_kv8_row(int n_kv, int dim) { return (size_t) n_kv * dim + (size_t) n_kv * sizeof(float); }
 /// A Q8_0 cache row's bytes (InkAttn::kvq8): n_kv * dim codes, then n_kv * dim / 32 half scales.
 inline size_t ink_kvq8_row(int n_kv, int dim) { return (size_t) n_kv * dim + (size_t) n_kv * dim / 32 * sizeof(uint16_t); }
+/// A K8V4 value row's bytes: n_kv * dim / 2 nibble codes, then n_kv half scales (one a head, per token).
+inline size_t ink_kvq4_row(int n_kv, int dim) { return (size_t) n_kv * dim / 2 + (size_t) n_kv * sizeof(uint16_t); }
 /// Whether ink_attend_batch() runs here (FP8 caches need it: attend_batch() reads fp16 only).
 bool ink_kv8_ok();
 

@@ -200,12 +200,14 @@ private:
     bool ctrl_bf16_ = false;   ///< --loop-bf16: the loop controllers' matrices in BF16
     bool kv8_ = false;         ///< the attention caches in FP8 E4M3 (load_geometry()); else fp16
     bool kvq8_ = false;        ///< the attention caches in Q8_0 (load_geometry(), --kv q8_0)
+    bool kvv4_ = false;        ///< K8V4 (STRATA_KV_K8V4, with kvq8_): values 4-bit per token, keys stay Q8_0
     bool int8_dot_ = false;    ///< STRATA_KV_INT8: long rows' scores by __dp4a on the Q8_0 caches (InkAttn::int8_dot)
     size_t kv_row() const {
         return kv8_    ? ink_kv8_row(n_kv_, head_dim_)
                : kvq8_ ? ink_kvq8_row(n_kv_, head_dim_)
                        : (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
     }
+    size_t kv_row_v() const { return kvv4_ ? ink_kvq4_row(n_kv_, head_dim_) : kv_row(); }
     int pass_ = 0;   ///< the core's pass the call under way is in
     int attn_mixed_il_ = -1;   ///< layer whose attn ink_mix_norm was folded into the previous tail
     int attn_mixed_pass_ = 0;
