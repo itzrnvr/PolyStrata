@@ -17,7 +17,25 @@ is replaced.
   (`kv_row_v()`) + 4-bit nibble/per-32 dequant in `dequant_kernel`. (The fallback still hits the open
   ZHA/expert file-view race under some settings — see ZHA_CRASH.md — independent of K8V4.)
 
-## Speed (31,226-token prompt, two runs each, medians)
+## Speed — CORRECTED: null at 31K in the natural cache (numbers of record)
+The pinned-config gains below do **not** survive the production (natural-cache) protocol. Re-measured
+on build `1a6592f`, natural cache (no count/arena pin, swaps+lookup default), `--tokens @prompt31k.txt
+--max-new 256`, RAM line identical ("mapped files"), two runs each:
+
+| arm | experts | decode tok/s | experts-from-VRAM % | prefill tok/s | VRAM peak MiB | set fnv |
+|---|---|---|---|---|---|---|
+| q8_0 | 1557 | 41.19 / 40.81 (41.00) | 96.3 | 979.5 / 978.5 | 7155 | 4f414047e44630f1 |
+| K8V4 | 1588 | 40.23 / 40.24 (40.24) | 96.8 | 978.3 / 977.2 | 7139 | 543e348eaebea982 |
+
+**K8V4 = −1.9% decode, prefill flat (−0.1%), +31 experts (+2.0%), +0.5 pp residency.** It buys experts
+but does not convert them into speed at 31K. **No 31K speed win is claimed.** K8V4's case is the **250K
+path**, where KV bytes dominate VRAM and the 47% smaller value row frees room the expert cache cannot.
+The ~41 tok/s natural-cache baseline (1557 experts / 4.6 GiB) is the number of record; the old 29–30
+tok/s figures were the `STRATA_GPU_EXPERTS=1200` pin capping the cache at 3.6 GiB (≈1 GiB idle), not a
+different regime. The 46.5/47.2 of 26 Nov was this same natural-cache config (its "31,226-token prompt"
+was this id list tokenized as text through serve — not prose).
+
+### Pinned-config measurements (historical, NOT the production protocol)
 Frozen split (`STRATA_FREEZE_EXPERTS=1 --expert-swaps 0`), tail-skip 0:
 | arm | experts | decode tok/s | prefill tok/s | VRAM MiB |
 |---|---|---|---|---|
@@ -43,7 +61,7 @@ cannot either (the error is from the full history). The per-32 implementation wa
 **The 46.2 tok/s figure is withdrawn** (it was a non-frozen tail-skip-4 run, not reproduced under the
 clean frozen protocol).
 
-### NLL gate — PASSED (+0.20%, within run-to-run noise)
+### NLL gate — small quality cost (~+0.2%), no detectable loss
 Teacher-forced NLL on the fixed human-text set `D:\PolyStrata\terminal\fixed_set.json` (26 items:
 24×4096+128, 2×16384+128; 3328 scored continuation tokens; README+DETAILS+MODELS prose). Same pinned
 split every arm (`STRATA_FREEZE_EXPERTS=1 STRATA_GPU_EXPERTS=1200 --expert-swaps 0 --tail-skip 0`).

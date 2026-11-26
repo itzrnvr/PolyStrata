@@ -1,0 +1,43 @@
+# Tail-skip ladder on Inkling-2-Mini IQ2_M, RTX 3070 Ti Laptop 8 GB — measured
+
+Build `1a6592f` (exe 03:10:36). Speed: natural cache (no `STRATA_GPU_EXPERTS`, no arena pin, swaps and
+lookup default), `--tokens @prompt31k.txt --max-new 256`, 31,211-token id-list prompt, two runs each,
+median. NLL: frozen `STRATA_GPU_EXPERTS=1200 --expert-swaps 0`, `--score-set score8.tsv` (8 items,
+1024 continuation tokens), two runs each — **byte-identical** per skip. Every arm's RAM line is
+"the experts outside VRAM stay in the mapped files" (identical), and the speed set fnv is
+`4f414047e44630f1` (1557 experts) throughout. NLL deltas are therefore exact, not noise-floor bounded.
+
+`expert_used_count = 8`, so the highest routing place is 8: skip N drops place >= N+1. **skip 8 and 12
+are no-ops** (drop place >= 9, impossible) — verified: rec-c-s8-nll1 is byte-identical to rec-c-s0-nll1.
+The ladder is 5/6/7.
+
+| skip | decode median tok/s | Δspeed vs 0 | experts-from-VRAM % | NLL | ppl | ΔNLL vs 0 |
+|---|---|---|---|---|---|---|
+| 0 | 37.45 | +0.0% | 89.8 | 1.264432 | 3.5411 | +0.000% |
+| 4 (current default) | 40.83 | +9.0% | 96.3 | 1.285669 | 3.6171 | +1.680% |
+| 5 | 42.84 | +14.4% | 95.0 | 1.280753 | 3.5993 | +1.291% |
+| 6 | 41.08 | +9.7% | 93.4 | 1.265952 | 3.5465 | +0.120% |
+| 7 | 39.71 | +6.0% | 91.7 | 1.258387 | 3.5197 | −0.478% |
+
+## Reading
+- The curve is **non-monotonic in speed**: it peaks at skip 5 (42.84), not skip 4. skip 5 keeps the
+  rank-5 CPU experts that skip 4 drops, yet runs faster — the window-level drop interacts with the
+  prefetch/routing, so a bigger rank cut is not monotonically quicker. Two runs agree (42.88/42.81).
+- **skip 6 dominates skip 4**: slightly more speed (+9.7% vs +9.0%) at ~1/14 the NLL cost (+0.12% vs
+  +1.68%). On this held text it is essentially quality-free.
+- skip 7's NLL is *below* skip 0 (−0.48%): dropping the rank-8 experts improves held-text likelihood
+  here. Surprising, and possibly specific to the 8-item set; treat as "no quality cost", not a gain.
+- skip 5 is the speed pick (+14.4%) and still costs less NLL than skip 4 (+1.29% vs +1.68%).
+
+## Recommendation
+**skip 6** is the best speed/quality trade and a better default than 4: it matches/exceeds skip 4's
+speed at near-zero NLL cost. **skip 5** if decode speed is the priority (+14.4% for +1.29% NLL).
+skip 4 (today's default) is dominated by both. The choice is quality-vs-speed and belongs to the user;
+the non-monotonic speed and skip 7's negative ΔNLL are flagged rather than smoothed over.
+
+## Method notes
+- The earlier "noise floor / 2× rule" is withdrawn: with the RAM line held equal, scoring is
+  deterministic (byte-identical NLL pairs). The a1/a2 spread earlier was the RAM-policy axis
+  (mapped-files vs RAM-pool), not sampling noise.
+- The frozen pin (`STRATA_GPU_EXPERTS=1200`) is kept for NLL reproducibility only; it caps the cache at
+  3.6 GiB and is NOT used for speed (natural cache fills 1557 experts / 4.6 GiB, ~41 tok/s baseline).
