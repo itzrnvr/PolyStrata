@@ -75,6 +75,9 @@ struct ZhaCache {
     int* aux = nullptr;
     int now = 0;
 };
+/// STRATA_ZHA_DEBUG=1: sync after a launch, name the faulting one (pos/rows/built/cap in the message).
+void zha_debug_sync(void* stream, const char* tag, long long pos, int rows, int built, int cap);
+
 /// Forget every chunk the cache holds (the sequence jumped: the leaves may hold other rows now).
 void zha_cache_clear(ZhaCache& cache, int kv_heads, int max_chunks, void* stream);
 

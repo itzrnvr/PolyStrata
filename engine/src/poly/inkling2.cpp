@@ -2861,6 +2861,7 @@ void Inkling2::zha_recap(ZSlot& S, int cap) {
     S.zbuilt = keep;
     S.zcap = cap;
     if (had && exp_ && bytes_old > bytes_new + kArenaPiece) grow_cache(bytes_old - bytes_new, true);
+    ink::zha_debug_sync(st_, "recap", pos_, 0, S.zbuilt, cap);
 }
 
 // A prompt's read starts (prompt_begins()): every slot's room for the chunks up to the read's end, now, while the
@@ -2986,6 +2987,7 @@ void Inkling2::zha_widen(bool keep) {
     zwide_ = true;
     zkeep_now_ = mapped_heads;
     zw_owner_ = nullptr;   // nothing staged survives the buffers' time away
+    ink::zha_debug_sync(st_, "widen", pos_, 0, 0, mapped_heads);
 }
 
 // The prompt is read: the expert cache takes the buffers' VRAM back.
@@ -3009,6 +3011,7 @@ void Inkling2::zha_attention(int il, int n) {
     const int hk = n_kv_ * head_dim_, C = zha_.C;
     ink::store_q4(k_, S.kc, S.ksc, hk, pos_, n, 0, st_);   // the leaves: 4-bit
     ink::store_q4(v_, S.vc, S.vsc, hk, pos_, n, 0, st_);
+    ink::zha_debug_sync(st_, "leaves", pos_, n, S.zbuilt, S.zcap);
     {   // and the recent rows' ring in VRAM
         const int64_t first = pos_ % zring_;
         const int head = (int) std::min<int64_t>(n, zring_ - first);
@@ -3019,6 +3022,7 @@ void Inkling2::zha_attention(int il, int n) {
             store_q8(v_ + (size_t) head * hk, S.rvc, S.rvs, hk, 0, n - head, st_);
         }
     }
+    ink::zha_debug_sync(st_, "ring", pos_, n, S.zbuilt, S.zcap);
     ink::ZhaKv leaves, ring;
     leaves.kc = S.kc, leaves.ks = S.ksc, leaves.vc = S.vc, leaves.vs = S.vsc;
     leaves.q4 = 1;
@@ -3032,6 +3036,7 @@ void Inkling2::zha_attention(int il, int n) {
         if (refill < pos_) {   // 4-bit leaves to the Q8_0 ring
             ink::q4_to_q8(S.kc, S.ksc, refill, S.rkc, S.rks, refill, zring_, hk, (int) (pos_ - refill), st_);
             ink::q4_to_q8(S.vc, S.vsc, refill, S.rvc, S.rvs, refill, zring_, hk, (int) (pos_ - refill), st_);
+            ink::zha_debug_sync(st_, "refill", pos_, n, S.zbuilt, S.zcap);
         }
         S.zbuilt = std::min(S.zbuilt, (int) (pos_ / C));
         ink::zha_cache_clear(S.zcache, n_kv_, zha_max_chunks_, st_);
@@ -3045,12 +3050,14 @@ void Inkling2::zha_attention(int il, int n) {
         zha_room(S, (int) (pos_ / C));
         ink::zha_build(S.zrefs, leaves, (int64_t) opt_.max_context + 1, S.zbuilt, (int) (pos_ / C), C, zha_.R, n_kv_,
                        zha_max_chunks_, S.zk, S.zv, S.zb, st_, zha_q8n(S.zcap));
+        ink::zha_debug_sync(st_, "build_jump", pos_, n, S.zbuilt, S.zcap);
         S.zbuilt = (int) (pos_ / C);
     }
     const int done = (int) ((pos_ + n) / C);   // the chunks the call completes: from the ring
     zha_room(S, done);
     ink::zha_build(S.zrefs, ring, n_ring, S.zbuilt, done, C, zha_.R, n_kv_, zha_max_chunks_, S.zk, S.zv, S.zb, st_,
                    zha_q8n(S.zcap));
+    ink::zha_debug_sync(st_, "build_ring", pos_, n, S.zbuilt, S.zcap);
     S.zbuilt = std::max(S.zbuilt, done);
     S.zpos = pos_ + n;
     // an answer's token through the chunk cache takes its own small buffers; anything else the prompt's (a
@@ -3064,6 +3071,7 @@ void Inkling2::zha_attention(int il, int n) {
     const bool keep = n >= kStageRows && zw_owner_ == &S && zw_next_ == pos_;
     ink::zha_attend(blas_, zha_, q_, leaves, ring, n_ring, S.zk, S.zv, S.zb, S.zbuilt, zha_max_chunks_, pos_, n, n_head_,
                     n_kv_, rr_, fp(B.rel_bias), B.extent, n_rel_, sink_, wk, att_, st_, &S.zcache, keep, S.zcap);
+    ink::zha_debug_sync(st_, "attend_done", pos_, n, S.zbuilt, S.zcap);
     zw_owner_ = &S;
     zw_next_ = n >= kStageRows ? pos_ + n : -1;
 }

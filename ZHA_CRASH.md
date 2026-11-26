@@ -1,0 +1,55 @@
+# ZHA >131072 crash — localization log (2026-11-26)
+
+## Symptom
+Any prompt past ~131072 tokens with STRATA_INK_ZHA on dies with an async
+"illegal memory access", tagged by whichever sync runs next (`router`,
+`save state`, `the doorbell`, `cudaMemGetInfo`). 100K works (40.7 tok/s decode).
+
+## Controls
+- no-ZHA + q5_0, 140,426-token prompt: **passes** (659.7 tok/s prefill, 22.1 decode).
+  So the fault is ZHA-specific, not the base engine, not attn-requant.
+- ZHA + requant none, 200K: same crash → requant ruled out.
+- KEEP staging disabled (KEEP_FROM huge), growth off, pool variations: same crash.
+
+## Localization (STRATA_ZHA_DEBUG=1, sync after every ZHA launch)
+```
+ZHA-FAULT exact_dec_g pos=140425 rows=1 built=2194 cap=4096: illegal memory access
+```
+- Prefill completes. The fault is the **first decode token** (rows=1) after the
+  long prompt, in `zha_exact_dec_group_kernel` — the chunk cache's exact attention.
+- The "router" tag in untagged runs is the next sync after the async fault.
+- 143 s ≈ 140K prefill at ~975 tok/s: crash at the prefill/decode boundary.
+- The threshold is "first decode with built > 2048 chunks", not a prefill limit.
+
+## Asserts (device-side, in the ZHA kernels)
+- **The release build defines NDEBUG: `assert()` was compiled out.** The first three
+  debug runs proved nothing about the indices. Replaced with always-on traps
+  (`printf` + `__trap()`) that print the values (v5).
+- union counts, gather slots, summary rows (zsum4/zsum8h/build), staging slot
+  bounds, glist chunk bounds: now always-on.
+- `cmap[c] = -1` masked with `~kZhaMiss` becomes 0xBFFFFFFF (positive) — a `>= 0`
+  check alone cannot catch it; bounds now check `slot < (g+1)*P`.
+- fill runs on a side stream; a fault there poisons the context and surfaces at
+  the next main-stream sync — debug mode now syncs the side stream too (clean in v4).
+
+## Root cause (v9 stats)
+`ZHA-SEL g=* nf=2177 B=256 cnt=717..762` — **the selection itself keeps ~3x B.**
+The benchmark's repeated sentence makes hundreds of chunk scores tie bit-exactly.
+The two-level histogram threshold lands on a dense tie-bin (`thr` = the bin's lower
+edge, level 1 cannot split identical floats), and `pk >= thr` keeps **every tie**:
+720+ chunks instead of 256. The cache pool holds 600: `zha_assign_par_kernel` maps
+only `min(misses, P)` = 600, leaving 120+ staged chunks with the raw union index
+(`g*max_chunks + idx`, e.g. 16386 = 4*4096+2). `zha_exact_dec_group_kernel` reads
+that as a pool slot -> illegal access. The count varies per run because tail-skip
+routing (unfrozen) shifts the scores' tie structure.
+
+## Fix
+`zha_cap_sel()`: a deterministic block-wide prefix sum over the selection bytes;
+keep the first B selected chunks by index, drop the rest. Applied to all five
+selection kernels (pick_select_dec, select, select_tile, tile2, tile3). Restores
+the invariant selection <= max_sel < pool (the R3 guard). Ties resolve to the
+lowest chunk indices, bit-stable across runs.
+
+## Next
+- 140K + 250K verification runs.
+- Controls if still unclear: POOL=0 (non-cached decode), MAX=1 (tiny selection).

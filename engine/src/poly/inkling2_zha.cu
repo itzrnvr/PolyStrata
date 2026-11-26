@@ -14,6 +14,7 @@ namespace strata::poly::ink {
 namespace {
 [[noreturn]] void nvidia_only() { throw std::runtime_error("the ZHA index (STRATA_INK_ZHA) runs on NVIDIA cards only"); }
 }  // namespace
+
 void store_q4(const float*, int8_t*, uint16_t*, int, long long, int, long long, void*) { nvidia_only(); }
 void q4_to_q8(const int8_t*, const uint16_t*, long long, int8_t*, uint16_t*, long long, long long, int, int, void*) {
     nvidia_only();
@@ -37,7 +38,19 @@ void zha_attend(void*, const Zha&, const float*, const ZhaKv&, const ZhaKv&, lon
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+__device__ int zha_trap_flag = 0;
+__device__ int zha_trap_info[8] = {};
+__device__ int zha_sel_stats[8][8] = {};
+
+// ZASSERT() is compiled out under NDEBUG (the release build); this one always fires: it prints the place and the
+// condition, then traps the kernel so the host sync names it.
+#define ZASSERT(cond) do { if (!(cond)) { if (atomicCAS(&zha_trap_flag, 0, 1) == 0) { zha_trap_info[0] = __LINE__; zha_trap_info[1] = -1; } __trap(); } } while (0)
 
 namespace strata::poly::ink {
 namespace {
@@ -108,6 +121,7 @@ __device__ __forceinline__ const uint16_t* zq_scales(const void* codes, size_t q
 // Summary row `row` (of khat or vhat: fp16, or with q8n its rows' int8 or 4-bit codes then their fp16 scales a 32
 // values).
 __device__ __forceinline__ void zsum4(const __half* base, size_t q8n, size_t row, int lane, float (&x)[4]) {
+    ZASSERT(!q8n || row < zq_rows(q8n));
     if (q8n && zq_4(q8n)) {
         const uint8_t* codes = reinterpret_cast<const uint8_t*>(base);
         const uint16_t b2 = *reinterpret_cast<const uint16_t*>(codes + row * (kZhaDim / 2) + 2 * lane);
@@ -126,6 +140,7 @@ __device__ __forceinline__ void zsum4(const __half* base, size_t q8n, size_t row
 }
 
 __device__ __forceinline__ uint4 zsum8h(const __half* base, size_t q8n, size_t row, int d) {   // 8 values as fp16
+    ZASSERT(!q8n || row < zq_rows(q8n));
     if (!q8n) return *reinterpret_cast<const uint4*>(base + row * kZhaDim + d);
     if (zq_4(q8n)) {
         const uint32_t a4 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(base) +
@@ -179,6 +194,7 @@ __global__ void zha_build_kernel(const float* __restrict__ refs, ZhaKv ring, lon
         for (int i = 0; i < 4; ++i) kh[i] = ak[i] / l, vh[i] = av[i] / l;
         const float dot = warp_sum(qr.x * kh[0] + qr.y * kh[1] + qr.z * kh[2] + qr.w * kh[3]) * sc;
         const size_t row = ((size_t) g * zq_cap(q8n, max_chunks) + c) * R + r, o = row * kZhaDim + 4 * lane;
+        ZASSERT(row < zq_rows(q8n));
         if (q8n && zq_4(q8n)) {   // 4-bit codes, a scale a 32 values (8 lanes)
             float ak2 = fmaxf(fmaxf(fabsf(kh[0]), fabsf(kh[1])), fmaxf(fabsf(kh[2]), fabsf(kh[3])));
             float av2 = fmaxf(fmaxf(fabsf(vh[0]), fabsf(vh[1])), fmaxf(fabsf(vh[2]), fabsf(vh[3])));
@@ -281,6 +297,45 @@ __device__ __forceinline__ int zha_far(long long own, int C, int recent, long lo
     return max(0, (int) (*fr / C) - 1);         // far chunks 1..nf
 }
 
+// A selection's hard cap: the threshold keeps every tie at it, and a repetitive context can tie hundreds of chunks
+// (more than max_sel, more than the cache's pool).  Keep the first B selected chunks by index -- a block-wide prefix
+// sum of the bytes, deterministic whatever the ties.  sel: max_chunks bytes, nt threads, B the cap.
+__device__ __forceinline__ void zha_cap_sel(uint8_t* sel, int max_chunks, int B, int nt) {
+    __shared__ int scan[32];
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, warps = nt >> 5;
+    int carry = 0;
+    for (int c0 = 0; c0 < max_chunks; c0 += 4 * nt) {
+        const int c = c0 + tid * 4;
+        int cnt = 0;
+        for (int j = 0; j < 4 && c + j < max_chunks; ++j) cnt += sel[c + j] != 0;
+        int v = cnt;
+        for (int o = 1; o < 32; o <<= 1) {
+            const int t2 = __shfl_up_sync(0xffffffffu, v, o);
+            if (lane >= o) v += t2;
+        }
+        if (lane == 31) scan[w] = v;
+        __syncthreads();
+        if (w == 0) {
+            int t = lane < warps ? scan[lane] : 0;
+            for (int o = 1; o < 32; o <<= 1) {
+                const int t2 = __shfl_up_sync(0xffffffffu, t, o);
+                if (lane >= o) t += t2;
+            }
+            scan[lane] = t;
+        }
+        __syncthreads();
+        int base = (v - cnt) + (w ? scan[w - 1] : 0) + carry;
+        for (int j = 0; j < 4 && c + j < max_chunks; ++j) {
+            if (sel[c + j]) {
+                if (base >= B) sel[c + j] = 0;
+                ++base;
+            }
+        }
+        carry += scan[warps - 1];
+        __syncthreads();
+    }
+}
+
 // The selection's scores of a KV group: for each far chunk, the best of the group's heads' scores less that head's
 // best, so a chunk one head needs ranks as high as one another head needs.  One block a token.
 __global__ void zha_pick_kernel(const float* __restrict__ score, int heads, size_t head_stride, int max_chunks,
@@ -348,6 +403,8 @@ __global__ void zha_select_kernel(const float* __restrict__ score, int max_chunk
         __syncthreads();
     }
     for (int c = threadIdx.x; c < max_chunks; c += blockDim.x) out[c] = c >= 1 && c <= nf && s[c - 1] > lo_s;
+    __syncthreads();
+    zha_cap_sel(out, max_chunks, B, blockDim.x);
 }
 
 // A tile of `tile` tokens chooses together: for each far chunk, the best over the tile's tokens of (its score less the
@@ -413,6 +470,9 @@ __global__ void zha_select_tile_kernel(const float* __restrict__ score, int max_
         const int nf = zha_far(pos + t, C, recent, &fr);
         uint8_t* out = sel + (size_t) t * max_chunks;
         for (int c = threadIdx.x; c < max_chunks; c += blockDim.x) out[c] = c >= 1 && c <= nf && comb[c - 1] > lo_s;
+        __syncthreads();
+        zha_cap_sel(out, max_chunks, B, blockDim.x);
+        __syncthreads();
     }
 }
 
@@ -446,18 +506,23 @@ __global__ void zha_union_kernel(const uint8_t* __restrict__ sel, int sels, size
         const int c = 32 * wi + k;
         const bool any = c < nch && (c == 0 || ((v[k >> 2] >> (8 * (k & 3))) & 0xffu));
         if (!any || cmap[c] >= 0) continue;
-        cmap[c] = base + atomicAdd(count, 1);
-        glist[1 + atomicAdd(&glist[0], 1)] = c;
+        const int idx = atomicAdd(count, 1);
+        ZASSERT(idx < max_chunks);
+        cmap[c] = base + idx;
+        const int gi = atomicAdd(&glist[0], 1);
+        ZASSERT(gi < max_chunks);
+        glist[1 + gi] = c;
     }
 }
 
 // The staged chunks' keys and values of KV head g, from the leaves into the staging buffer (128 values a key).
 // A block a chunk, a thread 8 bytes of codes or 4 fp16 values.
 __global__ void zha_gather_kernel(ZhaKv leaves, int g, int C, const int* __restrict__ cmap,
-                                  const int* __restrict__ glist, ZhaKv stage) {
+                                  const int* __restrict__ glist, ZhaKv stage, int max_chunks) {
     if ((int) blockIdx.x >= glist[0]) return;
     const int c = glist[1 + blockIdx.x];
     const int slot = cmap[c];
+    ZASSERT(slot >= 0 && slot < (g + 1) * max_chunks);
     for (int i = threadIdx.x; i < C * (kZhaDim / 4); i += blockDim.x) {
         const int j = i / (kZhaDim / 4), d = 4 * (i % (kZhaDim / 4));
         const size_t from = (size_t) ((long long) c * C + j) * leaves.row + (size_t) g * kZhaDim + d;
@@ -682,6 +747,9 @@ __global__ void __launch_bounds__(1024) zha_select_tile2_kernel(const float* __r
         const int nf = nfs[t - t0];
         uint8_t* out = sel + (size_t) t * max_chunks;
         for (int c = tid; c < max_chunks; c += blockDim.x) out[c] = c >= 1 && c <= nf && comb[c - 1] >= thr;
+        __syncthreads();
+        zha_cap_sel(out, max_chunks, B, blockDim.x);
+        __syncthreads();
     }
 }
 
@@ -730,6 +798,9 @@ __global__ void __launch_bounds__(1024) zha_select_tile3_kernel(const float* __r
         const int nf = nfs[t - t0];
         uint8_t* out = sel + (size_t) t * max_chunks;
         for (int c = tid; c < max_chunks; c += blockDim.x) out[c] = c >= 1 && c <= nf && comb[c - 1] >= thr;
+        __syncthreads();
+        zha_cap_sel(out, max_chunks, B, blockDim.x);
+        __syncthreads();
     }
 }
 
@@ -768,6 +839,7 @@ __global__ void __launch_bounds__(1024) zha_pick_select_dec_kernel(const float* 
     const float lo = zha_block_min(mn, red), hi = zha_block_max(mx, red);
     const int B = nf ? min(nf, max(min_chunks, min(max_sel, (int) lrintf(budget * nf)))) : 0;
     float thr = -INFINITY;
+    int hsum0 = -1, k0rec = -1, as0 = -1, need0 = B;
     if (B < nf && hi > lo) {
         float a = lo, width = (hi - lo) / 1024.f;
         bool top_bin = true;   // the range's upper end open (the largest values clamp into the last bin)
@@ -806,7 +878,13 @@ __global__ void __launch_bounds__(1024) zha_pick_select_dec_kernel(const float* 
             if (tid < 1024 && S >= need && Sabove < need) found = 1023 - tid, above_s = Sabove;
             __syncthreads();
             const int k = found;
+            if (level == 0 && tid == 0) {
+                int hs = 0;
+                for (int q = 0; q < 1024; ++q) hs += hist[q];
+                hsum0 = hs; k0rec = k; as0 = above_s;
+            }
             need -= above_s;
+            if (level == 0) need0 = need;
             a = a + k * width;
             b_end = (top_bin && k == 1023) ? b_end : a + width;
             top_bin = top_bin && k == 1023;
@@ -816,6 +894,16 @@ __global__ void __launch_bounds__(1024) zha_pick_select_dec_kernel(const float* 
         thr = a;
     }
     for (int c = tid; c < max_chunks; c += nt) sel[c] = c >= 1 && c <= nf && pk[c - 1] >= thr;
+    __syncthreads();
+    zha_cap_sel(sel, max_chunks, B, nt);
+    __syncthreads();
+    if (tid == 0) {
+        int cnt = 0;
+        for (int c = 0; c < max_chunks; ++c) cnt += sel[c] != 0;
+        zha_sel_stats[g][0] = nf; zha_sel_stats[g][1] = B; zha_sel_stats[g][2] = cnt; zha_sel_stats[g][3] = __float_as_int(thr);
+        zha_sel_stats[g][4] = __float_as_int(lo); zha_sel_stats[g][5] = __float_as_int(hi);
+        zha_sel_stats[g][6] = hsum0; zha_sel_stats[g][7] = k0rec;
+    }
 }
 
 // The exact part of an answer's token for head blockIdx.x: chunk 0 and the selected far chunks (the group's list,
@@ -826,7 +914,7 @@ __global__ void __launch_bounds__(128) zha_exact_dec_kernel(const float* __restr
                                                             ZhaKv ring, long long n_ring, int max_chunks, long long pos,
                                                             int n_head, int kv, int C, int recent,
                                                             const float* __restrict__ rr, const float* __restrict__ table,
-                                                            int extent, int nrel, float* __restrict__ part, int seg_total) {
+                                                            int extent, int nrel, float* __restrict__ part, int seg_total, int P) {
     __shared__ float qs[kZhaDim], rv[32], wm[4], wl[4], wo[4][kZhaDim];
     const int head = blockIdx.x, seg = blockIdx.y, segs = gridDim.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int g = head / (n_head / kv);
@@ -839,6 +927,7 @@ __global__ void __launch_bounds__(128) zha_exact_dec_kernel(const float* __restr
     zha_far(own, C, recent, &fr);
     const int* gl = glist + (size_t) g * (max_chunks + 1);
     const int nl = gl[0];
+    ZASSERT(nl >= 0 && nl <= max_chunks);
     const int rc0 = (int) (fr / C), last = (int) (own / C), nr = last - rc0 + 1;
     const int items = nl + nr;
     const int per_seg = (items + segs - 1) / segs, i0 = seg * per_seg, i1 = min(items, i0 + per_seg);
@@ -849,6 +938,7 @@ __global__ void __launch_bounds__(128) zha_exact_dec_kernel(const float* __restr
         bool from_ring;
         if (it < nl) {
             c = gl[1 + it];
+            ZASSERT(c >= 0 && c < max_chunks);
             if ((long long) c * C >= fr) continue;   // a recent chunk: the ring's
             from_ring = false;
         } else {
@@ -857,6 +947,13 @@ __global__ void __launch_bounds__(128) zha_exact_dec_kernel(const float* __restr
         }
         const long long j0 = (long long) c * C, j1 = min(j0 + C, own + 1);
         const int slot = from_ring ? 0 : cmap[c] & ~kZhaMiss;
+        if (!from_ring && !(cmap[c] >= 0 && slot < (g + 1) * P)) {
+            if (atomicCAS(&zha_trap_flag, 0, 1) == 0) {
+                zha_trap_info[0] = c; zha_trap_info[1] = slot; zha_trap_info[2] = g; zha_trap_info[3] = P;
+                zha_trap_info[4] = cmap[c]; zha_trap_info[5] = (int) pos; zha_trap_info[6] = nl; zha_trap_info[7] = it;
+            }
+            continue;
+        }
         // the scores: lane keys j0 + lane and j0 + 32 + lane
         float s2[2];
 #pragma unroll
@@ -1041,7 +1138,7 @@ __global__ void __launch_bounds__(128) zha_exact_dec_group_kernel(const float* _
                                                                   int n_head, int C, int recent,
                                                                   const float* __restrict__ rr,
                                                                   const float* __restrict__ table, int extent, int nrel,
-                                                                  float* __restrict__ part, int seg_total) {
+                                                                  float* __restrict__ part, int seg_total, int P) {
     constexpr int PER = 3, KPS = 4;   // KPS: keys a step of the values (8 lanes a key, 16 values a lane)
     __shared__ float qs[PER][kZhaDim], rv[PER][16], wm[4][PER], wl[4][PER], wo[4][PER][kZhaDim];
     const int g = blockIdx.x, seg = blockIdx.y, segs = gridDim.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
@@ -1056,6 +1153,7 @@ __global__ void __launch_bounds__(128) zha_exact_dec_group_kernel(const float* _
     zha_far(own, C, recent, &fr);
     const int* gl = glist + (size_t) g * (max_chunks + 1);
     const int nl = gl[0];
+    ZASSERT(nl >= 0 && nl <= max_chunks);
     const int rc0 = (int) (fr / C), last = (int) (own / C), nr = last - rc0 + 1;
     const int items = nl + nr;
     const int per_seg = (items + segs - 1) / segs, i0 = seg * per_seg, i1 = min(items, i0 + per_seg);
@@ -1074,6 +1172,7 @@ __global__ void __launch_bounds__(128) zha_exact_dec_group_kernel(const float* _
         bool from_ring;
         if (it < nl) {
             c = gl[1 + it];
+            ZASSERT(c >= 0 && c < max_chunks);
             if ((long long) c * C >= fr) continue;
             from_ring = false;
         } else {
@@ -1082,6 +1181,13 @@ __global__ void __launch_bounds__(128) zha_exact_dec_group_kernel(const float* _
         }
         const long long j0 = (long long) c * C, j1 = min(j0 + C, own + 1);
         const int slot = from_ring ? 0 : cmap[c] & ~kZhaMiss;
+        if (!from_ring && !(cmap[c] >= 0 && slot < (g + 1) * P)) {
+            if (atomicCAS(&zha_trap_flag, 0, 1) == 0) {
+                zha_trap_info[0] = c; zha_trap_info[1] = slot; zha_trap_info[2] = g; zha_trap_info[3] = P;
+                zha_trap_info[4] = cmap[c]; zha_trap_info[5] = (int) pos; zha_trap_info[6] = nl; zha_trap_info[7] = it;
+            }
+            continue;
+        }
         float s[2][PER];
 #pragma unroll
         for (int h2 = 0; h2 < 2; ++h2) {
@@ -1430,6 +1536,7 @@ __device__ __forceinline__ void zha_raw_issue(int c, uint8_t* raw, const ZhaKv& 
             zha_cp(vsd + j * 8, ring.vs + at, 8);
         }
     } else {   // 4-bit chunk of the staging buffer: its keys back to back (64 code bytes, 4 scales a key)
+        ZASSERT(cmap[c] >= 0);
         const size_t slot = (size_t) cmap[c];
         const uint8_t* kc = reinterpret_cast<const uint8_t*>(stage.kc) + slot * C * 64;
         const uint8_t* vc = reinterpret_cast<const uint8_t*>(stage.vc) + slot * C * 64;
@@ -1596,6 +1703,7 @@ zha_exact_kernel(const float* __restrict__ q, ZhaKv stage, const int* __restrict
             for (int b = 0; b < 32; ++b)
                 for (uint32_t bits = want[b]; bits; bits &= bits - 1, ++k)
                     if (k % gridDim.y == blockIdx.y) lst[n++] = w0 + 32 * b + __ffs(bits) - 1;
+            ZASSERT(n <= 1024);
             nlst = n;
         }
         __syncthreads();
@@ -2023,6 +2131,7 @@ __global__ void __launch_bounds__(256) zha_fill_q4_kernel(ZhaKv leaves, const in
     const int j = threadIdx.x >> 2, part = threadIdx.x & 3;   // row j of the chunk, its 16 bytes `part`
     for (int b = blockIdx.x; b < misses; b += gridDim.x) {
         const int c = a[2 + b], slot = cmap[c] & ~kZhaMiss;
+        ZASSERT(slot >= 0 && slot < (g + 1) * P);
         const size_t from = (size_t) ((long long) c * 64 + j) * leaves.row + (size_t) g * kZhaDim;   // in values
         const size_t to = ((size_t) slot * 64 + j) * kZhaDim;
         const uint4 k = *reinterpret_cast<const uint4*>(leaves.kc + from / 2 + 16 * part);
@@ -2145,7 +2254,10 @@ zha_attend_kernel(const float* __restrict__ q, ZhaKv stage, const int* __restric
             for (long long j = (long long) c * C; j < j1; ++j) {
                 float k[4], v[4];
                 if (recent_c) zload(ring, j % n_ring, g, lane, k, v);
-                else zload(stage, (long long) (cmap[c] & ~kZhaMiss) * C + (j - (long long) c * C), g, lane, k, v);
+                else {
+                    ZASSERT(cmap[c] >= 0);
+                    zload(stage, (long long) (cmap[c] & ~kZhaMiss) * C + (j - (long long) c * C), g, lane, k, v);
+                }
                 float s = warp_sum(q4.x * k[0] + q4.y * k[1] + q4.z * k[2] + q4.w * k[3]) * sc;
                 const long long d = own - j;
                 if (d < extent) {
@@ -2203,6 +2315,39 @@ zha_attend_kernel(const float* __restrict__ q, ZhaKv stage, const int* __restric
 
 }  // namespace
 
+// STRATA_ZHA_DEBUG=1: synchronize after every launch and name the faulting one (a fault otherwise surfaces at a
+// later sync, tagged by whatever runs there -- the router, a memory query).
+static bool zdbg_on() {
+    static int v = -1;
+    if (v < 0) { const char* e = std::getenv("STRATA_ZHA_DEBUG"); v = (e && std::atoi(e) != 0) ? 1 : 0; }
+    return v != 0;
+}
+void zha_debug_sync(void* stream, const char* tag, long long pos, int rows, int built, int cap) {
+    if (!zdbg_on()) return;
+    if (pos < 130000 && rows > 4) return;   // the fault is at the long context's end: the early prefill runs at speed
+    const cudaError_t e = cudaStreamSynchronize(cs(stream));
+    {
+        int flag = 0;
+        if (cudaMemcpyFromSymbol(&flag, zha_trap_flag, sizeof(int), 0, cudaMemcpyDeviceToHost) == cudaSuccess && flag) {
+            int info[8] = {};
+            cudaMemcpyFromSymbol(info, zha_trap_info, sizeof(info), 0, cudaMemcpyDeviceToHost);
+            std::fprintf(stderr, "ZHA-TRAP %s c=%d slot=%d g=%d P=%d cmap=%d pos=%d nl=%d it=%d (line %d)\n", tag,
+                         info[0], info[1], info[2], info[3], info[4], info[5], info[6], info[7], info[1] == -1 ? info[0] : 0);
+            int st[8][8] = {};
+            cudaMemcpyFromSymbol(st, zha_sel_stats, sizeof(st), 0, cudaMemcpyDeviceToHost);
+            for (int g = 0; g < 8; ++g)
+                std::fprintf(stderr, "ZHA-SEL g=%d nf=%d B=%d cnt=%d thr=%08x lo=%08x hi=%08x hsum0=%d k0=%d\n", g, st[g][0],
+                             st[g][1], st[g][2], (unsigned) st[g][3], (unsigned) st[g][4], (unsigned) st[g][5], st[g][6], st[g][7]);
+            throw std::runtime_error("ZHA-TRAP " + std::string(tag));
+        }
+    }
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "ZHA-FAULT %s pos=%lld rows=%d built=%d cap=%d: %s\n", tag, pos, rows, built, cap,
+                     cudaGetErrorString(e));
+        throw std::runtime_error(std::string("ZHA-FAULT ") + tag + ": " + cudaGetErrorString(e));
+    }
+}
+
 void store_q4(const float* x, int8_t* codes, uint16_t* scales, int n, long long pos, int rows, long long ring,
               void* stream) {
     if (rows <= 0) return;
@@ -2242,6 +2387,7 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
                 int rows, int n_head, int kv_heads, const float* r, const float* table, int extent, int nrel,
                 const float* sinks, const ZhaWork& wk, float* out, void* stream, ZhaCache* cache, bool keep, int sum_cap) {
     if (rows <= 0) return;
+#define ZCK(tag) zha_debug_sync(stream, tag, pos, rows, built, cap)
     if (z.C != kZhaKeys || z.R != 4 || !leaves.q4 || !ring.kc || ring.q4)
         throw std::logic_error("ink::zha_attend: chunks of 64, 4 references, 4-bit leaves and a Q8_0 ring");
     // a selection's chunks in shared memory: a score each (zha_pick_select_dec_kernel, zha_select_tile2/3_kernel)
@@ -2261,6 +2407,7 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
     if (!cached && (!kept_stage || !keep)) {
         zha_fill_int_kernel<<<grid((size_t) wk.heads * max_chunks, 256), 256, 0, cs(stream)>>>(
             wk.cmap, (size_t) wk.heads * max_chunks, -1);
+        ZCK("reset");
         if (cudaMemsetAsync(wk.count, 0, (size_t) wk.heads * sizeof(int), cs(stream)) != cudaSuccess)
             throw std::runtime_error("ink::zha_attend: memset");
     }
@@ -2277,12 +2424,17 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
     const int segs = few ? 32 : 1;
     // an answer's token through the cache with its own kernels (groups of 2 or 3 heads, selections that fit kSmem)
     const bool dec = cached && per > 1 && per <= 3 && (size_t) max_chunks * sizeof(float) <= kSmem;
+    if (zdbg_on() && rows <= 4)
+        std::fprintf(stderr, "ZHA-PATH rows=%d pos=%lld cached=%d dec=%d per=%d mc=%d P=%d built=%d heads=%d keep=%d cap=%d\n",
+                     rows, pos, (int) cached, (int) dec, per, max_chunks, cache ? cache->P : 0, built, wk.heads, (int) keep, cap);
     if (dec && built > 0) {
         zha_score_dec_kernel<<<dim3(grid(nch, 32), kv_heads), 128, 0, cs(stream)>>>(
             q, (const int8_t*) khat, q8n, bhat, nch, max_chunks, n_head, per, wk.score, wk.rstar, hs);
+        ZCK("score_dec");
     } else if (few && built > 0) {   // a thread a chunk of a group, its heads' scores at once
         zha_score_few_kernel<4><<<dim3(grid(nch, 128), kv_heads, rows), 128, 0, cs(stream)>>>(
             q, (const __half*) khat, q8n, bhat, nch, max_chunks, n_head, per, wk.score, wk.rstar, hs);
+        ZCK("score_few");
     }
     if (cached) {
         // every group at once: selections, the chunks they read, the cache's hits and misses, the attention
@@ -2298,33 +2450,44 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
             zha_pick_select_dec_kernel<<<kv_heads, 1024, (size_t) max_chunks * sizeof(float), cs(stream)>>>(
                 wk.score, per, hs, max_chunks, pos, z.C, z.recent, z.budget, z.min_chunks, z.max_sel, wk.sel,
                 cache->pmap, 1.f);
+        ZCK("pick_dec");
             sels = 1;
         } else if (per > 1) {
             zha_pick_kernel<<<dim3(rows, kv_heads), 128, 0, cs(stream)>>>(wk.score, per, hs, max_chunks, pos, z.C,
                                                                           z.recent, wk.score + (size_t) n_head * hs);
+        ZCK("pick_c");
             zha_select_kernel<<<dim3(rows, kv_heads), 128, 0, cs(stream)>>>(
                 wk.score + (size_t) n_head * hs, max_chunks, pos, z.C, z.recent, z.budget, z.min_chunks, z.max_sel,
                 wk.sel, hs);
+        ZCK("select_c");
             sels = 1;
         } else {
             zha_select_kernel<<<dim3(rows, n_head), 128, 0, cs(stream)>>>(wk.score, max_chunks, pos, z.C, z.recent,
                                                                           z.budget, z.min_chunks, z.max_sel, wk.sel, hs);
+        ZCK("select_c1");
         }
         zha_step_reset_kernel<<<64, 256, 0, cs(stream)>>>(wk.cmap, (size_t) kv_heads * max_chunks, wk.count, wk.glist,
                                                           max_chunks, cache->aux, cache->P, kv_heads);
+        ZCK("step_reset");
         zha_union_kernel<<<dim3(grid(words, 64), kv_heads), 64, 0, cs(stream)>>>(wk.sel, sels, hs, rows, max_chunks,
                                                                                  built, wk.cmap, wk.count, 0, wk.glist);
+        ZCK("union_c");
         zha_lookup_kernel<<<dim3(grid(std::max(built, 1), 128), kv_heads), 128, 0, cs(stream)>>>(
             wk.cmap, built, -1, cache->P, max_chunks, cache->now, cache->stamp, cache->pmap, cache->aux);
-        if (cache->P <= 1024)
+        ZCK("lookup");
+        if (cache->P <= 1024) {
             zha_assign_par_kernel<<<kv_heads, (cache->P + 31) / 32 * 32, 0, cs(stream)>>>(
                 wk.cmap, cache->P, max_chunks, cache->now, cache->owner, cache->stamp, cache->pmap, cache->aux);
-        else
+            ZCK("assign_par");
+        } else {
             zha_assign_kernel<<<kv_heads, 1, 0, cs(stream)>>>(wk.cmap, -1, cache->P, max_chunks, cache->now,
                                                              cache->owner, cache->stamp, cache->pmap, cache->aux);
+            ZCK("assign");
+        }
         const auto fill = [&](cudaStream_t s) {
             zha_fill_q4_kernel<<<dim3(kFillBlocks, kv_heads), 256, 0, s>>>(leaves, wk.cmap, cache->aux, cache->P,
                                                                            cache->pool, max_chunks);
+        ZCK("fill");
         };
         if (!dec) {
             fill(cs(stream));
@@ -2332,7 +2495,9 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
                 q, cache->pool, wk.cmap, ring, n_ring, wk.score, wk.sel, wk.rstar, (const __half*) vhat, max_chunks,
                 pos, n_head, kv_heads, 0, z.R, z.C, z.recent, 1, r, table, extent, nrel, sinks, out, hs, sels, wk.S, 1,
                 0, segs, n_head, 1, q8n);
+        ZCK("attend_c");
             zha_join_kernel<<<dim3(rows, n_head), 32, 0, cs(stream)>>>(wk.S, segs, n_head, 0, sinks, out);
+        ZCK("join_c");
             return;
         }
         // the misses cross the bus (the fill waits on PCIe) while the tail reads VRAM: on a stream of their own
@@ -2350,22 +2515,28 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
         cudaStreamWaitEvent(side, ready, 0);
         fill(side);
         cudaEventRecord(filled, side);
+        zha_debug_sync(side, "fill_side", pos, rows, built, cap);
         // the tail in segments, then (the fill done) the exact part: the selected chunks, chunk 0 and the recent keys,
         // all joined with the sinks
         constexpr int segs_all = kSegExact + kSegTail;
         zha_tail_dec_kernel<<<dim3(n_head, kSegTail), 128, 0, cs(stream)>>>(
             wk.score, wk.rstar, wk.sel, (const __half*) vhat, q8n, max_chunks, pos, n_head, kv_heads, z.R, z.C,
             z.recent, hs, sels, wk.S, kSegExact, segs_all);
+        ZCK("tail_dec");
         cudaStreamWaitEvent(cs(stream), filled, 0);
-        if (per == 3 && nrel <= 16)   // a group's three heads in one launch
+        if (per == 3 && nrel <= 16) {   // a group's three heads in one launch
             zha_exact_dec_group_kernel<<<dim3(kv_heads, kSegExact), 128, 0, cs(stream)>>>(
                 q, cache->pool, wk.cmap, wk.glist, ring, n_ring, max_chunks, pos, n_head, z.C, z.recent, r, table,
-                extent, nrel, wk.S, segs_all);
-        else
+                extent, nrel, wk.S, segs_all, cache->P);
+            ZCK("exact_dec_g");
+        } else {
             zha_exact_dec_kernel<<<dim3(n_head, kSegExact), 128, 0, cs(stream)>>>(
                 q, cache->pool, wk.cmap, wk.glist, ring, n_ring, max_chunks, pos, n_head, kv_heads, z.C, z.recent, r,
-                table, extent, nrel, wk.S, segs_all);
+                table, extent, nrel, wk.S, segs_all, cache->P);
+            ZCK("exact_dec");
+        }
         zha_join_kernel<<<dim3(rows, n_head), 32, 0, cs(stream)>>>(wk.S, segs_all, n_head, 0, sinks, out);
+        ZCK("join_dec");
         return;
     }
     for (int g = 0; g < kv_heads; ++g) {
@@ -2385,6 +2556,7 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
             zha_score_kernel<4><<<dim3(tblocks, std::min(split, std::max(1, nch / (kZhaKeys / 4)))), kZhaWarps * 32, 0,
                                   cs(stream)>>>(q, (const __half*) khat, bhat, nch, max_chunks, rows, n_head, g, per, sc,
                                                 rs, hs, q8n, pos, z.C, z.recent, top);
+        ZCK("score");
         // the selections: the group's one (or each head's, in a group of one); a prompt's in tiles of tokens
         int sels = per;
         if (sel3) {
@@ -2397,16 +2569,20 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
             zha_select_tile3_kernel<<<tiles, 1024, (size_t) max_chunks * sizeof(float), cs(stream)>>>(
                 sc, per, hs, top, max_chunks, pos, rows, kTile, z.C, z.recent, z.budget, z.min_chunks, z.max_sel,
                 wk.sel);
+        ZCK("sel3");
             sels = 1;
         } else if (per > 1) {
             zha_pick_kernel<<<rows, 128, 0, cs(stream)>>>(sc, per, hs, max_chunks, pos, z.C, z.recent, pick);
+        ZCK("pick");
             if (few)
                 zha_select_kernel<<<rows, 128, 0, cs(stream)>>>(pick, max_chunks, pos, z.C, z.recent, z.budget,
                                                                 z.min_chunks, z.max_sel, wk.sel, 0);
+        ZCK("select_f");
             sels = 1;
         } else if (few) {
             zha_select_kernel<<<dim3(rows, per), 128, 0, cs(stream)>>>(sc, max_chunks, pos, z.C, z.recent, z.budget,
                                                                        z.min_chunks, z.max_sel, wk.sel, hs);
+        ZCK("select_f1");
         }
         if (!few && !sel3) {
             const bool picks = sels == 1 && per > 1;
@@ -2421,6 +2597,7 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
                 zha_select_tile2_kernel<<<dim3(tiles, sels), 1024, (size_t) max_chunks * sizeof(float), cs(stream)>>>(
                     base, max_chunks, pos, rows, kTile, z.C, z.recent, z.budget, z.min_chunks, z.max_sel, wk.sel, hs,
                     picks);
+        ZCK("sel2");
             } else {
                 float* comb = wk.S + (size_t) per * rows * extent + 65536;   // past the bias and the bits
                 if ((size_t) (comb - wk.S) + (size_t) sels * tiles * max_chunks > wk.s_floats)
@@ -2428,6 +2605,7 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
                 zha_select_tile_kernel<<<dim3(tiles, sels), 128, 0, cs(stream)>>>(
                     base, max_chunks, pos, rows, kTile, z.C, z.recent, z.budget, z.min_chunks, z.max_sel, wk.sel, hs,
                     comb);
+        ZCK("selt");
             }
         }
         // the chunks they read, staged: from the leaves in RAM into VRAM of their own
@@ -2435,6 +2613,7 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
         int* cmap = wk.cmap + (size_t) hk * max_chunks;
         if (!kept_stage && g > 0) {   // the head before's places are not this one's
             zha_fill_int_kernel<<<grid((size_t) max_chunks, 256), 256, 0, cs(stream)>>>(cmap, (size_t) max_chunks, -1);
+        ZCK("reset_g");
             if (cudaMemsetAsync(wk.count, 0, sizeof(int), cs(stream)) != cudaSuccess)
                 throw std::runtime_error("ink::zha_attend: memset");
         }
@@ -2443,7 +2622,9 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
         zha_union_kernel<<<grid(max_chunks / 32, 64), 64, 0, cs(stream)>>>(wk.sel, sels, hs, rows, max_chunks, built,
                                                                            cmap, wk.count + hk, hk * max_chunks,
                                                                            wk.glist);
-        zha_gather_kernel<<<std::max(built, 1), 256, 0, cs(stream)>>>(leaves, g, z.C, cmap, wk.glist, wk.stage);
+        ZCK("union");
+        zha_gather_kernel<<<std::max(built, 1), 256, 0, cs(stream)>>>(leaves, g, z.C, cmap, wk.glist, wk.stage, max_chunks);
+        ZCK("gather");
         if (!few) {
             // a prompt batch: the exact keys on the tensor cores, the tail on its own, joined with the sinks.  In
             // wk.S: the group's bias by distance [per][rows][extent], the blocks' bits, the partials.
@@ -2461,9 +2642,11 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
                                                       r + (size_t) (g * per + pp) * nrel, n_head * nrel, &zero,
                                                       bias + (size_t) pp * rows * extent, extent);
                 if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("ink::zha_attend: bias product failed");
+        ZCK("bias");
             }
             zha_bits_kernel<<<dim3(blocks, grid(words, 128)), 128, 0, cs(stream)>>>(wk.sel, sels, hs, rows, max_chunks,
                                                                                     bits, words, nullptr);
+        ZCK("bits");
             static bool attr = false;
             if (!attr) {
                 cudaFuncSetAttribute(zha_exact_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * kZhaRaw);
@@ -2472,18 +2655,24 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
             zha_exact_kernel<<<dim3(blocks, kExactSplit), kZhaWarps * 32, 2 * kZhaRaw, cs(stream)>>>(
                 q, wk.stage, cmap, ring, n_ring, wk.sel, sels, hs, max_chunks, pos, rows, n_head, g, per, z.C,
                 z.recent, bias, extent, part, psegs, bits, words);
+        ZCK("exact");
             zha_tail_mma_kernel<4><<<dim3(blocks, tsplit), kZhaWarps * 32, 0, cs(stream)>>>(
                 sc, wk.sel, rs, (const __half*) vhat, max_chunks, pos, rows, g, per, z.C, z.recent, hs, sels, part,
                 psegs, kExactSplit, q8n);
+        ZCK("tail");
             zha_join_group_kernel<<<dim3(rows, per), 32, 0, cs(stream)>>>(part, psegs, per, n_head, g * per, sinks, out);
+        ZCK("join_g");
             continue;
         }
         zha_attend_kernel<<<dim3(rows, per, segs), 128, 0, cs(stream)>>>(
             q, wk.stage, cmap, ring, n_ring, sc, wk.sel, rs, (const __half*) vhat, max_chunks, pos, n_head, kv_heads,
             g * per, z.R, z.C, z.recent, 1, r, table, extent, nrel, sinks, out, hs, sels, wk.S, 1, 0, segs, n_head, 0,
             q8n);
+        ZCK("attend_f");
         zha_join_kernel<<<dim3(rows, per), 32, 0, cs(stream)>>>(wk.S, segs, n_head, g * per, sinks, out);
+        ZCK("join_f");
     }
+#undef ZCK
 }
 
 }  // namespace strata::poly::ink
