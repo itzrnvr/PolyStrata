@@ -3330,7 +3330,8 @@ void Engine::load(const Options& o) {
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
     gg_ = std::make_unique<Shards>(opt_.model);
-    if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
+    const bool df2_pack_file = opt_.draft_model.size() >= 5 && opt_.draft_model.compare(opt_.draft_model.size() - 5, 5, ".pack") == 0;
+    if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1 && !df2_pack_file) dg_ = std::make_unique<Shards>(opt_.draft_model);
 #if defined(STRATA_GPU_METAL)
     if (opt_.kv_format == KvFmt::kAuto) {
         const MetaValue* arch = gg_->get("general.architecture");

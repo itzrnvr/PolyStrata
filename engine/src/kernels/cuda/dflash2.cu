@@ -951,7 +951,10 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_kernel(Df2Segs segs, const i
     const int row_g = (blockIdx.x * WARPS + warp) * R;
     const Df2Seg sg = df2_pick(segs, row_g);
     const int row0 = row_g - sg.row0;
-    const int nb = n_in / 32, steps = nb / 16;
+    const int nb = n_in / 32, steps = (nb + 15) / 16;
+    const int last_blocks = nb - (steps - 1) * 16;   // 1..16 blocks in the final step
+    const int valid_lanes = last_blocks * 2;          // 16 values a lane, 32 a block: 2 lanes a block
+    const bool partial_last = last_blocks < 16;
     const uint2* wq = reinterpret_cast<const uint2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane;
     const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1);
     const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
@@ -962,20 +965,21 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_kernel(Df2Segs segs, const i
         for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
 #pragma unroll UNR
     for (int st = 0; st < steps; ++st) {
+        const bool mask = partial_last && st == steps - 1 && lane >= valid_lanes;   // the reduction's tail: zero, never read out of bounds
         int4 w[R];
         float dw[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const uint2 raw = wq[(size_t) st * 256 + r * 32];   // 8 rows x 32 lanes x 8 bytes = 2 KB a step
+            const uint2 raw = mask ? make_uint2(0u, 0u) : wq[(size_t) st * 256 + r * 32];   // 8 rows x 32 lanes x 8 bytes = 2 KB a step
             w[r] = make_int4((int) (raw.x & 0x0F0F0F0Fu), (int) ((raw.x >> 4) & 0x0F0F0F0Fu), (int) (raw.y & 0x0F0F0F0Fu), (int) ((raw.y >> 4) & 0x0F0F0F0Fu));
-            dw[r] = __half2float(wd[(size_t) st * 128 + r * 16]);
+            dw[r] = mask ? 0.0f : __half2float(wd[(size_t) st * 128 + r * 16]);
         }
         float xs[8];
 #pragma unroll
-        for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+        for (int c = 0; c < 8; ++c) xs[c] = mask ? 0.0f : xd[(size_t) c * nb + st * 16 + (lane >> 1)];
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
-            const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
+            const int4 x = mask ? make_int4(0, 0, 0, 0) : xv[(size_t) c * (n_in / 16) + st * 32];
             int xsum = STRATA_DP4A(0x01010101, x.x, 0);
             xsum = STRATA_DP4A(0x01010101, x.y, xsum);
             xsum = STRATA_DP4A(0x01010101, x.z, xsum);
@@ -1785,7 +1789,7 @@ static int df2_q4_auto(int rows) {
 #define DF2_Q4_AUTO(rows) df2_q4_auto(rows)
 #endif
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
-    if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
+    if (n < 1 || n > 3 || n_in % 32 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
     Df2Segs segs;
     int rows = 0;
     for (int i = 0; i < n; ++i) {

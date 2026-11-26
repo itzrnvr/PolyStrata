@@ -17,6 +17,8 @@
 #include "engine.hpp"
 #include "inkling2_kernels.hpp"
 #include "inkling2_zha.hpp"
+#include "loopcd.hpp"
+#include "strata/core/dflash2.hpp"
 
 #include <functional>
 #include <utility>
@@ -47,8 +49,8 @@ protected:
     void alloc_caches() override;
     void assign_scratch() override;
     // A call of a few tokens keeps a scratch of its own, and a prompt batch's is lent to the expert cache between
-    // prompts (Engine::use_scratch()).  Not with the drafter, whose features are a whole call's rows, nor on ROCm on
-    // Linux, nor where nothing would be lent: the experts frozen, or every one of them in VRAM (inkling2.cpp).
+    // prompts (Engine::use_scratch()); the drafter's features are strided by the layout's rows (buf_rows_).  Not on
+    // ROCm on Linux, nor where nothing would be lent: the experts frozen, or every one of them in VRAM (inkling2.cpp).
     bool scratch_layouts() const override;
     bool scores_apart() const;   ///< the attention's scores outside the scratch, for its two layouts to share
     bool every_expert_fits() const;
@@ -73,7 +75,7 @@ protected:
     // A call's residual streams and the core's bank from one layer run to the next: read() takes the calls through
     // the runs a group at a time.  With the drafter, its taps of three runs and the final normed state too, which
     // ds_commit() reads at the call's last layer run (ds_tap_'s four blocks).
-    int carry_rows() const override { return kBlocks + 2 + (ds_file_ ? kDsTaps : 0); }
+    int carry_rows() const override { return kBlocks + 2 + ((ds_file_ || df2_pack_) ? kDsTaps : 0); }
     void carry_at(float* at) override;
     float* carried(int i) override;
     void save_run(int il, int64_t pos, uint8_t* dst) override;
@@ -147,7 +149,7 @@ private:
     bool control_ffn(const float* msg, const Ctrl& c, const Block& B, int rows);
     bool control_ffn_row(const float* msg, const Ctrl& c, const Block& B, int row);
     void guess_block(int32_t token) override;
-    bool own_blocks() const override { return ds_file_ != nullptr; }
+    bool own_blocks() const override { return ds_file_ != nullptr || df2_pack_; }
     // only where moe_card() and layer_tail() are recorded together (whole_rec_), and not with the doorbell, whose
     // experts' sum comes in after the card's
     bool moe_sum_later(int n) const override { return n >= 1 && n <= kConvFew && whole_rec_ && !bell_; }
@@ -253,6 +255,20 @@ private:
           *ds_ctxf_ = nullptr, *ds_in_ = nullptr, *ds_sp_ = nullptr, *ds_state_ = nullptr, *ds_lat_ = nullptr,
           *ds_frc_ = nullptr, *ds_approx_ = nullptr, *ds_hscr_ = nullptr;
     void *ds_yq_ = nullptr, *ds_hq_ = nullptr, *ds_latq_ = nullptr, *ds_gq_ = nullptr;
+    // DFlash2 (--draft-model a .pack): the block-diffusion selector drafter, strata::core::Dflash2Drafter.  It reads the
+    // same four target features ds_tap_ captures (visits 5/23/41 + the post-output_norm state), assembled [rows][4*E].
+    std::unique_ptr<strata::core::Dflash2Drafter> df2_;
+    bool df2_pack_ = false;        ///< --draft-model is a DFlash2 .pack (not a DSpark GGUF)
+    float* df2_taps_ = nullptr;    ///< [rows][4*n_embd] assembled from ds_tap_'s four blocks
+    float* df2_stage_ = nullptr;   ///< [8][n_embd] the block's normed embeddings: row 0 the anchor, rows 1..7 the mask
+    std::vector<float> df2_mask_, df2_anchor_;
+    int32_t df2_drafts_[8] = {};
+    float df2_probs_[8] = {};
+    int df2_n_new_ = 0;            ///< committed rows the last guess fed the drafter
+    int64_t df2_pos0_ = 0;
+    void df2_load();
+    void df2_assemble(int n);
+    void df2_guess(int32_t token);
     // STRATA_INK_ZHA=REFS: the full layers' attention through a ZHA index (arXiv 2610.42112): their keys and values
     // in pinned RAM as 4-bit leaves, chunk summaries in VRAM, a ring of the recent rows; each token reads the chunks
     // the summaries pick exactly and the others by their summaries (inkling2_zha.cu).  The rest of the cache: none.
@@ -303,7 +319,7 @@ private:
     int zkeep_now_ = 1;   ///< the heads the prompt staging is mapped for now
     size_t zcut_ = 0;
     ink::ZhaWork zwd_;   ///< an answer's token's (rows <= 4) when the prompt's are lent
-    static constexpr int64_t zkeep_from_ = 131072;   ///< KEEP (every KV head's staging kept) for prompts from here on
+    int64_t zkeep_from_ = 131072;   ///< KEEP (every KV head's staging kept) for prompts from here on; STRATA_INK_ZHA_KEEP_FROM overrides
     void zha_widen(bool keep);
     void zha_narrow();
     void prompt_begins() override {
@@ -321,6 +337,8 @@ private:
     // device scratch, a row a token
     float* bl_[kBlocks] = {};   ///< the residual streams the blocks started from
     float *bank_ = nullptr, *bank_out_ = nullptr;
+    LoopCdOpts loopcd_;         ///< LoopCD (off by default); the reference pass's state for the hidden contrast
+    float* loopcd_ref_ = nullptr;   ///< allocated only when loopcd_.mode != Off, so the default scratch is unchanged
     float* home_[kBlocks + 2] = {};   ///< bl_, bank_ and bank_out_ in the scratch, where carry_at(nullptr) puts them
     float* ds_home_ = nullptr;         ///< ds_tap_ in the scratch, likewise
     static constexpr int kDsTaps = 4;  ///< ds_tap_'s blocks of rows_ rows: three layer runs' inputs, the final state

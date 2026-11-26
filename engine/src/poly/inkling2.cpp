@@ -305,6 +305,11 @@ void Inkling2::load_geometry() {
                                : "unchanged (the cache is not q8_0)");
     }
 
+    loopcd_ = loopcd_from_env();
+    if (loopcd_.mode != LoopCdOpts::Off)
+        std::fprintf(stderr, "strata-poly: LoopCD %s (w %.3f, ref pass %d of %d)\n",
+                     loopcd_mode_name(loopcd_.mode), (double) loopcd_.omega, loopcd_.ref_pass, n_pass_);
+
     const MetaValue* pattern = find("attention.sliding_window_pattern");
     need(pattern && pattern->type == MetaType::ARRAY && (int) pattern->items.size() >= n_layer_,
          "attention.sliding_window_pattern has no value for every layer");
@@ -328,8 +333,10 @@ void Inkling2::load_geometry() {
                 need(v < pattern->items.size() && (pattern->items[v].u != 0) == swa_[(size_t) il],
                      "attention.sliding_window_pattern differs between a layer's applications");
             }
-    if (!opt_.draft_model.empty()) ds_open();
-    if (opt_.window == 0) opt_.window = ds_file_ ? ds_block_ : 1;
+    df2_pack_ = opt_.draft_model.size() >= 5 && opt_.draft_model.compare(opt_.draft_model.size() - 5, 5, ".pack") == 0;
+    if (!opt_.draft_model.empty() && !df2_pack_) ds_open();
+    if (df2_pack_) { ds_visit_[0] = 5; ds_visit_[1] = 23; ds_visit_[2] = 41; }
+    if (opt_.window == 0) opt_.window = ds_file_ ? ds_block_ : (df2_pack_ ? 8 : 1);
     zha_load();
     // The index keeps one sequence's leaves, ring and summaries, and has not been run beside the drafter.
     need(!zha_on_ || !ds_file_, "the ZHA index (STRATA_INK_ZHA) runs without --draft-model");
@@ -556,11 +563,11 @@ DsScreen Inkling2::ds_screen() const {
 // mixed into each drafter layer's keys and values at the rows' positions and the Markov head's context.
 void Inkling2::ds_commit(int n) {
     const size_t E = (size_t) n_embd_;
-    output_rows(0, n, ds_tap_ + 3 * (size_t) rows_ * E);
+    output_rows(0, n, ds_tap_ + 3 * (size_t) buf_rows_ * E);
     const DsPos p{recording_ ? at_ : nullptr, (long long) pos_};
     DsMix m;
     m.tap = ds_tap_;
-    m.tap_stride = (size_t) rows_ * E;
+    m.tap_stride = (size_t) buf_rows_ * E;
     m.alpha = ds_alpha_;
     for (int l = 0; l < 3; ++l) m.norm[l] = ds_[(size_t) l].dflare;
     m.norm[3] = ds_mnorm_;
@@ -581,8 +588,61 @@ void Inkling2::ds_commit(int n) {
 // probabilities, into h_block_.  A block's launches read its position and anchor on the card (ds_at_), so they are
 // the same for every block of its length: recorded once, then replayed with one call.  Launched one by one, a
 // block's 123 kernels spanned 1.55 ms of an RTX 5090's time, 1.33 ms of it busy.
+void Inkling2::df2_load() {
+    df2_ = std::make_unique<strata::core::Dflash2Drafter>();
+    std::string err;
+    if (!df2_->load(opt_.draft_model, 0, err)) throw std::runtime_error("DFlash2 pack load: " + err);
+    const int N = df2_->n_embd();
+    if (N != n_embd_) throw std::runtime_error("DFlash2 pack width is not the target's");
+    df2_mask_.assign((size_t) N, 0.f);
+    df2_anchor_.assign((size_t) N, 0.f);
+    embed(df2_->mask_token(), df2_mask_.data());
+    ck(cudaMalloc((void**) &df2_stage_, (size_t) 8 * N * sizeof(float)), "df2 stage");
+    std::vector<float> rows((size_t) 8 * N, 0.f);
+    for (int r = 1; r < 8; ++r) std::memcpy(rows.data() + (size_t) r * N, df2_mask_.data(), (size_t) N * sizeof(float));
+    ck(cudaMemcpy(df2_stage_, rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice), "df2 stage");
+    rms_norm(df2_stage_ + N, fp(tok_norm_), df2_stage_ + N, N, 7, rms_eps_, st_);   // norm the mask rows
+    std::vector<int32_t> vocab((size_t) n_unpadded_);
+    for (int i = 0; i < n_unpadded_; ++i) vocab[(size_t) i] = i;
+    auto fn = [this, N](const int32_t*, int n, float* out, cudaStream_t cs) {
+        cudaMemcpyAsync(out, df2_stage_, (size_t) n * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+    };
+    if (!df2_->bind_raw(fn, output_.p, (int) output_.type, (int64_t) n_vocab_, vocab, err))
+        throw std::runtime_error("DFlash2 bind: " + err);
+    df2_->set_max_drafts(7);
+    ck(cudaStreamSynchronize(cs(st_)), "df2 load");
+    std::fprintf(stderr, "strata-poly: DFlash2 drafter loaded (%d taps, %d drafts, vocab %d)\n",
+                 df2_->n_taps(), 7, n_unpadded_);
+}
+
+// ds_tap_'s four [rows][E] blocks -> df2_taps_ [rows][4E], the layout the drafter's context/draft reads.
+void Inkling2::df2_assemble(int n) {
+    const size_t E = (size_t) n_embd_;
+    for (int k = 0; k < kDsTaps; ++k)
+        ck(cudaMemcpy2DAsync(df2_taps_ + (size_t) k * E, (size_t) 4 * E * sizeof(float),
+                             ds_tap_ + (size_t) k * buf_rows_ * E, E * sizeof(float), E * sizeof(float), (size_t) n,
+                             cudaMemcpyDeviceToDevice, cs(st_)), "df2 taps");
+}
+
+void Inkling2::df2_guess(int32_t token) {
+    const int N = n_embd_;
+    const int nb = (int) std::min<int64_t>({8, (int64_t) opt_.window, opt_.max_context - pos_});
+    if (nb < 2 || pos_ < 1 || df2_n_new_ < 1) return;
+    df2_assemble(df2_n_new_);
+    embed(token, df2_anchor_.data());
+    ck(cudaMemcpyAsync(df2_stage_, df2_anchor_.data(), (size_t) N * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "df2 anchor");
+    rms_norm(df2_stage_, fp(tok_norm_), df2_stage_, N, 1, rms_eps_, st_);
+    std::string err;
+    if (!df2_->draft(df2_taps_, df2_n_new_, df2_pos0_, token, df2_drafts_, df2_probs_, err))
+        throw std::runtime_error("DFlash2 draft: " + err);
+    const int nd = nb - 1;
+    for (int i = 0; i < nd; ++i) { h_block_[i].token = df2_drafts_[i]; h_block_[i].prob = df2_probs_[i]; }
+    block_n_ = nd;
+}
+
 void Inkling2::guess_block(int32_t token) {
     block_n_ = 0;
+    if (df2_) { df2_guess(token); return; }
 #if defined(STRATA_GPU_METAL)
     const int cap = std::min(ds_block_, 4);
 #else
@@ -913,7 +973,7 @@ bool Inkling2::scores_apart() const {
 #ifdef STRATA_VMM_NO_PROMPT_LEND
     return false;
 #else
-    return !ds_file_ && !freeze_experts_asked_ && mmq_ && vmm_ && !split_ && rows_ >= kStageRows;
+    return !freeze_experts_asked_ && mmq_ && vmm_ && !split_ && rows_ >= kStageRows;
 #endif
 }
 
@@ -971,6 +1031,7 @@ void Inkling2::assign_scratch() {
     for (float*& b : bl_) b = fbuf(e);
     bank_ = fbuf(e);
     bank_out_ = fbuf(e);
+    if (loopcd_.mode != LoopCdOpts::Off) loopcd_ref_ = fbuf(e);   // gated: the default scratch is unchanged
     std::copy(bl_, bl_ + kBlocks, home_);
     home_[kBlocks] = bank_;
     home_[kBlocks + 1] = bank_out_;
@@ -1064,6 +1125,12 @@ void Inkling2::assign_scratch() {
         ds_approx_ = fbuf(B * (size_t) ds_screen_rows(n_unpadded_));
         ds_hscr_ = (float*) bytes(ds_screen_scratch_bytes(n_unpadded_));
         if (!ds_ring_ && scratch_) ds_load();
+    }
+    if (df2_pack_) {
+        const size_t E = (size_t) n_embd_;
+        if (!ds_tap_) ds_tap_ = ds_home_ = fbuf(kDsTaps * n * E);
+        df2_taps_ = fbuf((size_t) buf_rows_ * 4 * E);
+        if (!df2_ && scratch_) df2_load();
     }
     if (!side_) {
         cudaStream_t s = nullptr;
@@ -1604,10 +1671,10 @@ void* Inkling2::grab(const std::function<void()>& work) {
 // A layer's head: part 1 its launches up to the keys and values, 2 the ones after the attention, 3 all of them.
 void Inkling2::head_part(Layer& L, int il, int n, int part) {
     Block& B = blocks_[(size_t) il];
-    if ((part & 1) && ds_file_) {   // the drafter's features: the inputs of three layer runs
+    if ((part & 1) && (ds_file_ || df2_pack_)) {   // the drafter's features: the inputs of three layer runs
         const int visit = visit_of(il, pass_of(il));
         for (int k = 0; k < 3; ++k)
-            if (visit == ds_visit_[k]) copy_rows(r_, ds_tap_ + (size_t) k * rows_ * n_embd_, n);
+            if (visit == ds_visit_[k]) copy_rows(r_, ds_tap_ + (size_t) k * buf_rows_ * n_embd_, n);
     }
     Slot& S = slots_[(size_t) slot_of(il, pass_of(il))];
     const size_t ne = (size_t) n * n_embd_;
@@ -1634,6 +1701,8 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
     const int core_block = core_start_ / blk_;
     const int n_bank = (core_end_ - core_start_) / blk_ - 1;
     if ((part & 1) && il == core_start_ && pass_ > 0) {
+        if (loopcd_.mode != LoopCdOpts::Off && pass_ == loopcd_.ref_pass && loopcd_.ref_pass < n_pass_)
+            copy_rows(r_, loopcd_ref_, n);   // LoopCD: keep the reference pass's output before the restart
         if (n_bank > 0) copy_rows(bl_[core_block + 1], bank_, n);
         copy_rows(r_, bank_out_, n);
         copy_rows(bl_[core_block], r_, n);
@@ -1647,6 +1716,11 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
             ink_mix_many(bank, q, kCtrl, msgs_.data(), core, n_embd_, st_, n);
         }
     }
+
+    // LoopCD: extrapolate the final pass's state away from the reference pass before the coda reads it.
+    if ((part & 1) && il == core_end_ && n_pass_ > 1 && loopcd_.mode == LoopCdOpts::Hidden &&
+        loopcd_.ref_pass < n_pass_)
+        loopcd_hidden(r_, loopcd_ref_, n * n_embd_, loopcd_.omega, st_);
 
     // the attention's inputs: a mix of the streams so far, one for a window layer and one each for Q, K and V for
     // a full one
@@ -2169,13 +2243,29 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
 void Inkling2::layer_tail(Layer&, int il, int n) {
     tail_rows(il, n);
     if (ds_file_ && il == n_layer_ - 1) ds_commit(n);
+    if (df2_pack_ && il == n_layer_ - 1) {
+        output_rows(0, n, ds_tap_ + 3 * (size_t) buf_rows_ * n_embd_);   // tap 4: the post-output_norm state (graph-safe)
+        df2_n_new_ = n; df2_pos0_ = pos_ - n;
+        if (df2_ && !recording_) {   // a prompt batch is not graph-captured: feed the drafter's ring here; decode feeds in df2_guess
+            df2_assemble(n);
+            std::string err;
+            const size_t E4 = (size_t) 4 * n_embd_;
+            for (int off = 0; off < n; off += 8) {   // context() takes at most kRows (8) rows a call
+                const int cn = std::min(8, n - off);
+                if (!df2_->context(df2_taps_ + (size_t) off * E4, cn, pos_ - n + off, err))
+                    throw std::runtime_error("DFlash2 context: " + err);
+            }
+        }
+    }
 }
 
 void Inkling2::tail_rows(int il, int n) {
     const Slot& S = slots_[(size_t) slot_of(il, pass_of(il))];
     if (std::exchange(moe_left_, false)) {   // moe_card() left the experts' sum here
 #if defined(STRATA_GPU_METAL)
-        const bool loop_restart = il == core_end_ - 1 && pass_ + 1 < n_pass_;
+        const bool loopcd_break = loopcd_.mode == LoopCdOpts::Hidden && il == core_end_ - 1 &&
+                                  pass_ + 1 == n_pass_ && loopcd_.ref_pass < n_pass_;
+        const bool loop_restart = (il == core_end_ - 1 && pass_ + 1 < n_pass_) || loopcd_break;
         const int next_il = il + 1;
         if (n > 1) {
             if (n <= kConvFew && whole_rec_ && !rows_of_ && !loop_restart && next_il < hi_ && n_embd_ <= 4096) {
@@ -2224,7 +2314,9 @@ void Inkling2::tail_rows(int il, int n) {
             return;
         }
 #else
-        const bool loop_restart = il == core_end_ - 1 && pass_ + 1 < n_pass_;
+        const bool loopcd_break = loopcd_.mode == LoopCdOpts::Hidden && il == core_end_ - 1 &&
+                                  pass_ + 1 == n_pass_ && loopcd_.ref_pass < n_pass_;
+        const bool loop_restart = (il == core_end_ - 1 && pass_ + 1 < n_pass_) || loopcd_break;
         const int next_il = il + 1;
         const bool graph_split = whole_first_layers() > 0 && pass_ == 0 && next_il == lo_ + whole_first_layers();
         const bool can_fuse_next = whole_rec_ && !rows_of_ && !loop_restart && !graph_split && next_il < hi_ &&
@@ -2616,6 +2708,9 @@ void Inkling2::zha_load() {
     zha_pool_ = (int) env_num("STRATA_INK_ZHA_POOL", 600);
     need(zha_.budget > 0.f && zha_.budget <= 1.f && zha_.max_sel >= 1 && zha_pool_ >= 0,
          "STRATA_INK_ZHA: _BUDGET in (0, 1], _MAX 1 or more, _POOL 0 or more");
+    need(zha_pool_ == 0 || zha_.max_sel + 1 <= zha_pool_,
+         "STRATA_INK_ZHA: _MAX must be below _POOL (a selected chunk needs a pool slot)");
+    zkeep_from_ = (int64_t) env_num("STRATA_INK_ZHA_KEEP_FROM", 131072);   // huge = never map the 8-head KEEP staging
     zring_ = (int64_t) zha_.recent + 2 * zha_.C + std::max(opt_.prompt_batch, 64) + 64;
     zha_max_chunks_ = (int) ((opt_.max_context + zha_.C - 1) / zha_.C + 31) / 32 * 32;   // words of 32 chunks
     zha_on_ = true;
@@ -2670,7 +2765,7 @@ void Inkling2::zha_alloc(int slot, int il, int pass) {
     S.zrefs = (float*) dmalloc(refs * sizeof(float), "the index");
     ck(cudaMemcpy(S.zrefs, zha_refs_.data() + k * refs, refs * sizeof(float), cudaMemcpyHostToDevice), "the index");
     if (zcap0_ == 0) {   // the summaries' room grows with the context where VRAM can come from the expert cache
-        zgrow_ = vmm_ && !pool_on_ && !freeze_experts_;
+        zgrow_ = vmm_ && !pool_on_ && !freeze_experts_ && env_num("STRATA_INK_ZHA_GROW", 1) != 0;
         zcap0_ = zgrow_ ? std::min(zha_max_chunks_, 1024) : zha_max_chunks_;   // 64K tokens first
     }
     S.zcap = 0;
