@@ -4136,6 +4136,11 @@ void Engine::alloc() {
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
             ev_bell_ = ev;
         }
+        if (h_bell_ && std::getenv("STRATA_E1_GATE0") && std::atoi(std::getenv("STRATA_E1_GATE0")) == 1) {
+            e1_gate0_ = true;
+            e1_xref_.assign((size_t) n_layer_ * n_expert_, {});
+            std::fprintf(stderr, "strata-poly: E1 gate0: logging cos(x, x_ref) for repeated (layer,expert) CPU misses\n");
+        }
 #endif
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
@@ -5858,6 +5863,28 @@ void Engine::bell_job() {
             host[j] = {m, m + L.gu_bytes, m + L.gu2(), w, 0, gs, us};
         else
             host[j] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes, w, 0, gs, us};
+    }
+    if (e1_gate0_) {   // E1 Gate 0: cos(this miss's input, the input the same (layer,expert) was last missed with)
+        double xx = 0;
+        for (int i = 0; i < n_embd_; ++i) xx += (double) h_x_[(size_t) i] * h_x_[(size_t) i];
+        for (int j = 0; j < n; ++j) {
+            const size_t key = (size_t) il * (size_t) n_expert_ + (size_t) h_bell_->e[j];
+            std::vector<float>& ref = e1_xref_[key];
+            if (ref.size() == (size_t) n_embd_ && xx > 0) {
+                double dot = 0, rr = 0;
+                for (int i = 0; i < n_embd_; ++i) {
+                    dot += (double) h_x_[(size_t) i] * ref[(size_t) i];
+                    rr += (double) ref[(size_t) i] * ref[(size_t) i];
+                }
+                const double cos = rr > 0 ? dot / std::sqrt(xx * rr) : 0.0;
+                ++e1_rep_; e1_cos_sum_ += cos; if (cos >= 0.999) ++e1_hit_;
+                if (e1_rep_ % 256 == 0)
+                    std::fprintf(stderr, "strata-poly: E1 gate0: repeats %lld hits %lld (cos>=0.999) R=%.3f mean_cos=%.4f\n",
+                                 e1_rep_, e1_hit_, (double) e1_hit_ / (double) e1_rep_, e1_cos_sum_ / (double) e1_rep_);
+            }
+            if (ref.size() != (size_t) n_embd_) ref.assign(h_x_, h_x_ + n_embd_);
+            else std::memcpy(ref.data(), h_x_, sizeof(float) * (size_t) n_embd_);
+        }
     }
     const Clock::time_point t0 = Clock::now();
     cpu_experts(*workers_, host, n, 1, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, h_x_,
@@ -8221,11 +8248,6 @@ void Engine::carry_in(int64_t from, int n) {
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     const bool picks = !next_ && std::exchange(eval_picks_, false) && want_logits && n == 1 && d_picks_;
     OnCard here(device_, split_);
-    struct Want {
-        bool& f;
-        bool was;
-        ~Want() { f = was; }
-    } want{want_logits_, want_logits_ || want_logits};
     try {
         run(tokens, n);
     } catch (...) {
@@ -8251,7 +8273,6 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             if (!want_logits) return;
             lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1);
             finish_logits(logits_, 1);
-            loopcd_logits(logits_, 1, n - 1);
             if (picks) {   // the lowest id of the largest score, as most_likely() picks it
                 likeliest(logits_, n_vocab_, d_picks_, st_);
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
@@ -8860,12 +8881,6 @@ void Engine::window(const int32_t* tokens, int t) {
     windowed_ = true;
     snap_bits_ = snap_tokens(t);
     snap_at_ = snap_;
-    {
-    struct Want {
-        bool& f;
-        bool was;
-        ~Want() { f = was; }
-    } want{want_logits_, true};
     try {
         run(tokens, t);
     } catch (...) {
@@ -8874,7 +8889,6 @@ void Engine::window(const int32_t* tokens, int t) {
         snap_bits_ = 0;
         recorded_ = recorded_ || recorded;
         throw;
-    }
     }
     windowed_ = false;
     snap_bits_ = 0;
@@ -8892,7 +8906,6 @@ void Engine::window(const int32_t* tokens, int t) {
     output_rows(0, t, h);
     lin(output_, h, wlogits_, t);
     finish_logits(wlogits_, t);
-    loopcd_logits(wlogits_, t, 0);
     if (picks) {
         likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
         ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),

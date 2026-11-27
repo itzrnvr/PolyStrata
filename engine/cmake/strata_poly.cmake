@@ -453,7 +453,9 @@ add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/expert
   add_executable(poly_cpu_x4_test src/poly/cpu_x4_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_cpu_x4_test PRIVATE strata_quant Threads::Threads)
   add_test(NAME poly_cpu_x4_test COMMAND poly_cpu_x4_test)
-  # the card's MXFP4 product against ggml's dequantizer on random blocks, without a model; needs a card, run by hand
+  # times one routed expert's single-row product (IQ2_S gate/up, IQ4_NL down) through cpu_experts(): GFLOPS, no model
+  add_executable(poly_cpu_bench src/poly/cpu_bench.cpp src/poly/cpu_experts.cpp)
+  target_link_libraries(poly_cpu_bench PRIVATE strata_quant Threads::Threads)  # the card's MXFP4 product against ggml's dequantizer on random blocks, without a model; needs a card, run by hand
   if(TARGET ggml-base)
     add_executable(poly_mxfp4_test src/poly/mxfp4_test.cu)
     target_include_directories(poly_mxfp4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_ggml_root}/ggml/include

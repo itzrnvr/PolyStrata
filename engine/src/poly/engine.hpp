@@ -1258,6 +1258,12 @@ protected:
     void* ev_bell_ = nullptr;
     bool bell_ = false;                           ///< this call rings (run())
     bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
+    // E1 Gate 0 (STRATA_E1_GATE0=1): the cosine between a CPU miss's input x and the last x the same (layer,expert) was
+    // missed with, over the run.  Counts repeats and hits (cos >= 0.999) — E1 (reuse the output) lives or dies on it.
+    bool e1_gate0_ = false;
+    std::vector<std::vector<float>> e1_xref_;   ///< per (layer, expert), the last missed input, n_embd floats
+    long long e1_rep_ = 0, e1_hit_ = 0;
+    double e1_cos_sum_ = 0;
     bool bell_on(int n) const;
     // Where a token alone routes on the card (the doorbell), rows the host takes are routed there too (route_card(),
     // step_ids_): the host's route() need not round the gates like the card's.  The first: whether a token alone is
