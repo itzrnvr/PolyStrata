@@ -46,13 +46,12 @@ int main() {
     std::normal_distribution<float> nd(0.f, 1.f);
     for (auto& v : x) v = nd(rng);
 
-    strata::poly::Workers workers(11);
     const double flop = 2.0 * 3.0 * (double) F * (double) E;   // gate+up+down, 2 flop/MAC
-    auto bench = [&](int n_exp, int iters) {
+    auto bench_t = [&](int n_exp, int threads, int iters) {
+        strata::poly::Workers workers(threads);
         std::vector<strata::poly::CpuExpert> ex((size_t) n_exp);
         for (int j = 0; j < n_exp; ++j)
             ex[(size_t) j] = {gate.data(), up.data(), down.data(), 1.f, 0, 1.f, 1.f};
-        // warmup
         strata::poly::cpu_experts(workers, ex.data(), n_exp, 1, (int) gu, (int) gu, (int) dn, E, F, x.data(), 0.f,
                                   false, out.data());
         const auto t0 = std::chrono::steady_clock::now();
@@ -60,15 +59,16 @@ int main() {
             strata::poly::cpu_experts(workers, ex.data(), n_exp, 1, (int) gu, (int) gu, (int) dn, E, F, x.data(), 0.f,
                                       false, out.data());
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        const double per = ms / iters;                       // ms per call (n_exp experts)
-        const double per_exp = per / n_exp;                  // ms per expert
+        const double per = ms / iters, per_exp = per / n_exp;
         const double gflops = (flop * n_exp * iters) / (ms / 1000.0) / 1e9;
-        std::printf("cpu_bench: n_exp=%d iters=%d  %.4f ms/call  %.4f ms/expert  %.1f GFLOPS  (%.1f GB/s at %.2f MB/expert)\n",
-                    n_exp, iters, per, per_exp, gflops,
-                    (3.19 * 1000.0) / per_exp / 1000.0, 3.19);
+        std::printf("cpu_bench: n_exp=%d threads=%2d iters=%d  %.4f ms/expert  %.1f GFLOPS  %.1f GB/s\n",
+                    n_exp, threads, iters, per_exp, gflops, (3.19 * 1000.0) / per_exp / 1000.0);
     };
-    bench(1, 200);   // one expert, one row: the single-miss cost
-    bench(8, 50);    // a layer's misses together: what the doorbell actually runs
-    bench(16, 30);
+    bench_t(1, 1, 200);
+    bench_t(1, 4, 200);
+    bench_t(1, 11, 200);
+    bench_t(2, 11, 150);
+    bench_t(4, 11, 100);
+    bench_t(8, 11, 50);
     return 0;
 }
