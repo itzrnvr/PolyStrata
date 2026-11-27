@@ -883,13 +883,17 @@ void Dflash2Drafter::log_stage(int64_t pos0, int n) {
     if (!log_on_) return;
     pend_pos0_ = pos0;
     pend_n_ = n;
-    for (int i = 0; i < n; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + i);
+    // positions before the prompt start (the ring's pre-context) are negative: they have no log row, and a negative
+    // index modulo kRing would wrap to a huge slot_pos_ subscript (host AV).  Only real positions are staged.
+    for (int i = 0; i < n; ++i)
+        if (pos0 + i >= 0) slot_pos_[(size_t) ((pos0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + i);
 }
 
 void Dflash2Drafter::log_flush() {
     if (!log_on_ || pend_pos0_ < 0) return;
     for (int i = 0; i < pend_n_; ++i) {
         const int64_t pos = pend_pos0_ + i;
+        if (pos < 0) continue;   // pre-context positions have no log row
         LogChunk& ch = cur_.writable((size_t) (pos / kLogChunk), N_);
         const size_t r = (size_t) (pos % kLogChunk);
         std::memcpy(&ch.q[r * N_], h_logq_ + (size_t) i * N_, N_);
@@ -1080,6 +1084,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             if (log_on_) {
                 for (int i = 0; i < slot_cnt[s]; ++i) {
                     const int64_t pos = slot_p0[s] + i;
+                    if (pos < 0) continue;   // pre-context positions have no log row
                     LogChunk& ch = cur_.writable((size_t) (pos / kLogChunk), N_);
                     const size_t r = (size_t) (pos % kLogChunk);
                     std::memcpy(&ch.q[r * N_], cb->h_logq[s] + (size_t) i * N_, N_);
@@ -1121,7 +1126,8 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                                              kring_[l], vring_[l], kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
                     }
                     for (int i = 0; i < m; ++i)
-                        slot_pos_[(size_t) ((pos0 + r0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + r0 + i);
+                        if (pos0 + r0 + i >= 0)
+                            slot_pos_[(size_t) ((pos0 + r0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + r0 + i);
                 }
             }
         } catch (const std::exception& e) {
@@ -1248,7 +1254,7 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n_new);
     ms_draft += ms_since(t0);
     ++rounds;
-    if (timing_ && rounds % 25 == 0)   // DEBUG: drafter-only cost per block (GPU ms and wall ms), periodic so a kill still shows it
+    if (timing_ && rounds % 5 == 0)   // drafter-only cost per block (GPU ms and wall ms), periodic so a kill still shows it
         std::fprintf(stderr, "strata dflash2 timing: %lld blocks, draft GPU %.3f ms/block, wall %.3f ms/block (ndraft %d)\n",
                      (long long) rounds, ms_gpu / (double) rounds, ms_draft / (double) rounds, ndraft_);
     return true;
