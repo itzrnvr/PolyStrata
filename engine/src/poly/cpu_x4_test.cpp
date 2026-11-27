@@ -32,6 +32,8 @@ bool fill(Q::Type t, std::vector<uint8_t>& w, int blocks, std::mt19937& rng) {
         auto put = [&](size_t at) { const uint16_t h = scale_half(rng); std::memcpy(b + at, &h, 2); };
         switch (t) {
             case Q::Type::Q4_0: case Q::Type::Q8_0: case Q::Type::IQ4_XS: case Q::Type::IQ3_XXS: put(0); break;
+            case Q::Type::IQ4_NL: put(0); break;   // d is the only scale the one-row and x4 kernels read
+            case Q::Type::IQ2_S: put(0); break;    // d at 0; the grid/sign/scale bytes stay random and finite
             case Q::Type::Q4_K: case Q::Type::Q5_K: put(0); put(2); break;
             case Q::Type::Q6_K: put(208); break;
             case Q::Type::MXFP4: b[0] = (uint8_t) (118 + rng() % 18); break;

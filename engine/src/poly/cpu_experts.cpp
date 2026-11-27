@@ -7,7 +7,9 @@
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <immintrin.h>
 #include <mutex>
@@ -128,9 +130,14 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
 }  // namespace
 
 CpuDotX4 cpu_dot_x4(int type) {
+    // STRATA_CPU_X4=0: the one-row products, for an A/B of the four-row kernels in one binary (default: on).
+    static const bool x4_on = [] {
+        const char* e = std::getenv("STRATA_CPU_X4");
+        return !(e && e[0] == '0');
+    }();
     const Rows r = rows_of(type);
     CpuDotX4 out;
-    if (r.x4 != nullptr) out.one = r.dot, out.four = r.x4;
+    if (x4_on && r.x4 != nullptr) out.one = r.dot, out.four = r.x4;
     return out;
 }
 
@@ -338,6 +345,9 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         for (int t = 0; t < rows; ++t) quantize(t);
     else
         workers.run(rows, quantize);
+    using StageClock = std::chrono::steady_clock;
+    static const bool stage_log = std::getenv("STRATA_CPU_STAGES") != nullptr;
+    const StageClock::time_point t_q = StageClock::now();
     const size_t au_step = own_act ? au_bytes : a_bytes;
 
     // The uses of one expert next to each other (by), and where each expert's run of them starts (run).
@@ -428,6 +438,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
             }
     });
+    const StageClock::time_point t_gu = StageClock::now();
 
     const int d_tasks = (n_embd + kRowsPerDownTask - 1) / kRowsPerDownTask;
     workers.run(d_tasks, [&](int t) {
@@ -463,6 +474,17 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             r += nr;
         }
     });
+    const StageClock::time_point t_dn = StageClock::now();
+    if (stage_log) {
+        static std::atomic<int> calls{0};
+        if (++calls % 32 == 1) {
+            const auto ms = [](StageClock::time_point a, StageClock::time_point b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            std::fprintf(stderr, "cpu stages: gu %.3f dn %.3f ms (n=%d rows=%d)\n", ms(t_q, t_gu), ms(t_gu, t_dn), n,
+                         rows);
+        }
+    }
 }
 
 }  // namespace strata::poly
