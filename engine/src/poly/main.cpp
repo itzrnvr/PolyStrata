@@ -384,6 +384,7 @@ struct Session {
     strata::spec::SuffixDrafter repeats;
     strata::spec::DraftPolicy policy;
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
+    double draft_conf = 0.0;              // --draft-conf P: the DFlash2 window ends where the product of its selector's probs < P
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
@@ -559,6 +560,7 @@ struct Session {
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
+            float dprob[strata::spec::DraftPolicy::kMaxT] = {};   // each draft's probability, for --draft-conf
             const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
@@ -586,9 +588,21 @@ struct Session {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
+                        dprob[n_d] = p;
                         if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
                     }
                     use = policy.choose(1 + n_d, k, match);
+                    // --draft-conf (window_rule.hpp): the DFlash2 pack's own confidence.  Every draft so far holds
+                    // only while the product of the selector's probabilities does; tokens it drops are never
+                    // verified, so the answer is the target's exact one either way (lossless, less verify work).
+                    if (draft_conf > 0.0 && engine.guesses_at_once() && !use.lookup && n_d > 0) {
+                        int t_conf = 1;
+                        double chain = 1.0;
+                        while (t_conf < use.t && t_conf - 1 < n_d &&
+                               (chain *= (double) dprob[t_conf - 1]) >= draft_conf)
+                            ++t_conf;
+                        use.t = t_conf;
+                    }
                 }
                 if (use.t == 1) {
                     if (card_picks) engine.eval_picks();
@@ -2045,6 +2059,8 @@ void usage() {
                  "  --lookup N             guess what followed an earlier repeat of the last N or more tokens\n"
                  "                         (default 3, 0 = never)\n"
                  "  --no-draft             do not run the block that guesses ahead\n"
+                 "  --draft-conf P         DFlash2 only: end a round's draft window where the product of the selector's\n"
+                 "                         probabilities falls below P (0 = off; lossless, fewer guesses verified)\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
@@ -2227,6 +2243,7 @@ int main(int argc, char** argv) {
     bool want_serve = false;
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
+    double draft_conf = 0.0;   // --draft-conf: the DFlash2 pack's window, by the product of its selector's probabilities
     bool stagger = false;   // --check-stagger
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow, score_ids;   // --score-ids: teacher-forced, not generated
@@ -2286,6 +2303,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookup") lookup = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model") o.draft_model = val();
+        else if (a == "--draft-conf") draft_conf = std::clamp(std::atof(val()), 0.0, 1.0);
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
@@ -2468,6 +2486,7 @@ int main(int argc, char** argv) {
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
         Session ss(engine, eos, cache, lookup);
+        ss.draft_conf = draft_conf;
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
         int rc = 0;

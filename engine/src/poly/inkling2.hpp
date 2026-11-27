@@ -155,6 +155,10 @@ private:
     void guess_block(int32_t token) override;
     void note_draft_accept(int accepted) override;   ///< adaptive DFlash2 width: narrow when a round accepts < 2
     bool own_blocks() const override { return ds_file_ != nullptr || df2_pack_; }
+    /// The DFlash2 pack is a few small layers of its own, not the target's: it runs with the experts offloaded.
+    /// --no-draft still turns it off.
+    bool block_offloaded() const override { return df2_on(); }
+    void keep_draft(int n) override;   ///< the pack drafter's context takes the window's kept rows only
     // only where moe_card() and layer_tail() are recorded together (whole_rec_), and not with the doorbell, whose
     // experts' sum comes in after the card's
     bool moe_sum_later(int n) const override { return n >= 1 && n <= kConvFew && whole_rec_ && !bell_; }
@@ -270,16 +274,19 @@ private:
     // same four target features ds_tap_ captures (visits 5/23/41 + the post-output_norm state), assembled [rows][4*E].
     std::unique_ptr<strata::core::Dflash2Drafter> df2_;
     bool df2_pack_ = false;        ///< --draft-model is a DFlash2 .pack (not a DSpark GGUF)
+    bool no_draft_ = false;        ///< --no-draft: the pack is loaded and tapped, but the block is not run
+    bool df2_pending_ = false;     ///< the call under way is a window: keep_draft() feeds the rows it keeps
+    bool df2_on() const { return df2_pack_ && !no_draft_; }
     float* df2_taps_ = nullptr;    ///< [rows][4*n_embd] assembled from ds_tap_'s four blocks
     float* df2_stage_ = nullptr;   ///< [8][n_embd] the block's normed embeddings: row 0 the anchor, rows 1..7 the mask
     std::vector<float> df2_mask_, df2_anchor_;
     int32_t df2_drafts_[8] = {};
     float df2_probs_[8] = {};
-    int df2_n_new_ = 0;            ///< committed rows the last guess fed the drafter
-    int64_t df2_pos0_ = 0;
+    int df2_n_new_ = 0;            ///< committed rows the last guess fed the drafter (its context ends at pos_)
+    int64_t df2_pos0_ = 0;         ///< the first of them (the call's first row, or a window's)
     int df2_width_ = 7;            ///< adaptive draft width: start 7, narrow toward 3 when a round accepts < 2, cap 7
     void df2_load();
-    void df2_assemble(int n);
+    void df2_assemble(int n, int off = 0);
     void df2_guess(int32_t token);
     // STRATA_INK_ZHA=REFS: the full layers' attention through a ZHA index (arXiv 2610.42112): their keys and values
     // in pinned RAM as 4-bit leaves, chunk summaries in VRAM, a ring of the recent rows; each token reads the chunks

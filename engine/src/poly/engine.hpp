@@ -376,6 +376,10 @@ public:
         else eval_picks_ = true;
     }
     void keep(int n);
+    /// A window's commit: its first n tokens are the sequence's and the rest are forgotten.  The rows of the call
+    /// are still in the drafter's tap buffer, so a family whose drafter keeps its own context (Inkling 2's DFlash2)
+    /// feeds it the n it keeps here, at the rows' positions — not the whole window.
+    virtual void keep_draft(int n) { (void) n; }
 
     /// Some files carry a block that guesses ahead: one layer that takes a token and the model's output for the
     /// token before it, and gives what the model would likely say after the token.  drafts(): it is there and runs.
@@ -385,10 +389,14 @@ public:
     /// context.  logits() is left alone.  An architecture may guess with a small model of its own instead of a
     /// block (draft_step()); the calls are the same.  A model trained to guess a block of tokens at once may guess
     /// them itself (block_mask(), under STRATA_BLOCK_GUESS=1): draft(token, 0, &p) makes a window's guesses in one
-    /// call, and the calls after it return them, whatever guess they are given.  It does so only while the card holds
-    /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
-    /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
-    bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && all_cached()); }
+    /// call, and the calls after it return them, whatever guess they are given.  The whole-model block runs every
+    /// layer, and with experts on the CPU it cost more than its right guesses saved (Clover on an 8 GB laptop wrote
+    /// 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without): it runs only while the card holds every
+    /// expert.  A family's own drafter (own_blocks()) is a few small layers of its own, and block_offloaded() says
+    /// when it runs with the experts offloaded (Inkling 2's DFlash2 pack).
+    bool drafts() const {
+        return next_ ? next_->drafts() : draft_ || (block_guess_ && (all_cached() || block_offloaded()));
+    }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
     /// Feedback after a window's verify: how many drafts were accepted.  A model with an adaptive drafter (Inkling 2's
@@ -734,6 +742,9 @@ protected:
     virtual void guess_block(int32_t token);
     /// True: the family guesses blocks itself (guess_block()), with --window above 1.
     virtual bool own_blocks() const { return false; }
+    /// own_blocks()'s block runs with the target's experts offloaded: it is a small drafter of its own and does not
+    /// run the model's layers, so it does not need all_cached().  The whole-model block does not set this.
+    virtual bool block_offloaded() const { return false; }
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;

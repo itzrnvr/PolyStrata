@@ -3566,6 +3566,10 @@ void Engine::load(const Options& o) {
     // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
     // mapping the attention caches - finds what it expects.
     ck(cudaStreamSynchronize(cs(st_)), "the load");
+    std::fprintf(stderr,
+                 "strata-poly: drafter %s: window %d, block_guess %d, %d of %d experts in VRAM, pack offload %d\n",
+                 drafts() ? "on" : "off", opt_.window, (int) block_guess_, cached_, n_moe_ * n_expert_,
+                 (int) block_offloaded());
     // A card of a split that has less free beside its layers than the reserve it keeps by default runs out of VRAM
     // in a later request, where one card alone can do nothing else.  It may be that another program held VRAM when
     // the split was made.  A larger reserve asked for (--vram-reserve-mib) only leaves the card without experts.
@@ -8950,6 +8954,7 @@ void Engine::took_way(int t, double ms) {
 void Engine::keep(int n) {
     if (n < 1 || n > win_) throw std::logic_error("keep takes 1 to the window's tokens");
     OnCard here(device_, split_);
+    keep_draft(n);   // the drafter's context takes the tokens kept, before a `from` rerun overwrites their taps
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
     if (n < win_) {

@@ -122,6 +122,7 @@ void Inkling2::load_geometry() {
     // window's tokens leave their convolutions' states for keep() to go back to (snap_of()).  Without the drafter a
     // token at a time unless --window asks for more: guesses from repeats of the conversation wrote 1.8% slower after
     // a short prompt that had few (RTX 5090, UD-Q4_K_XL, --window 4).  With it a window is its block.
+    no_draft_ = !opt_.draft;   // --no-draft: keep the pack loaded and tapped, but ask it for no guesses
     opt_.draft = false;
     // --batch: sequences beside the first, a token of each in one step() (batch_heads()), whose rows the _rows kernels
     // take kInkRows at a time.  Not with the drafter, whose caches and block are one sequence's.
@@ -662,31 +663,53 @@ void Inkling2::df2_load() {
                  df2_->n_taps(), 7, n_unpadded_);
 }
 
-// ds_tap_'s four [rows][E] blocks -> df2_taps_ [rows][4E], the layout the drafter's context/draft reads.
-void Inkling2::df2_assemble(int n) {
+// ds_tap_'s four [rows][E] blocks -> df2_taps_ [rows][4E], the layout the drafter's context/draft reads.  `off`
+// skips the first rows: only the last 8 committed rows are ever re-fed, however long the call was.
+void Inkling2::df2_assemble(int n, int off) {
     const size_t E = (size_t) n_embd_;
     for (int k = 0; k < kDsTaps; ++k)
         ck(cudaMemcpy2DAsync(df2_taps_ + (size_t) k * E, (size_t) 4 * E * sizeof(float),
-                             ds_tap_ + (size_t) k * buf_rows_ * E, E * sizeof(float), E * sizeof(float), (size_t) n,
-                             cudaMemcpyDeviceToDevice, cs(st_)), "df2 taps");
+                             ds_tap_ + (size_t) k * buf_rows_ * E + (size_t) off * E, E * sizeof(float),
+                             E * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs(st_)), "df2 taps");
 }
 
+// The drafter's context is the sequence's committed rows.  The draft call re-feeds the last `nctx` of them (it
+// attends over the ring for the older ones), at the positions they truly have: the anchor is pos_, so they end at
+// pos_ - 1.  A call longer than kRows (a prompt batch) feeds its last 8 only.
 void Inkling2::df2_guess(int32_t token) {
     const int N = n_embd_;
     const int nb = (int) std::min<int64_t>({8, (int64_t) opt_.window, opt_.max_context - pos_});
     if (nb < 2 || pos_ < 1 || df2_n_new_ < 1) return;
-    df2_assemble(df2_n_new_);
+    const int nctx = (int) std::min<int64_t>({df2_n_new_, 8, pos_});
+    if (nctx < 1) return;
+    const int off = df2_n_new_ - nctx;
+    df2_assemble(nctx, off);
     embed(token, df2_anchor_.data());
     ck(cudaMemcpyAsync(df2_stage_, df2_anchor_.data(), (size_t) N * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "df2 anchor");
     rms_norm(df2_stage_, fp(tok_norm_), df2_stage_, N, 1, rms_eps_, st_);
     std::string err;
     df2_->set_max_drafts(df2_width_);
-    if (!df2_->draft(df2_taps_, df2_n_new_, df2_pos0_, token, df2_drafts_, df2_probs_, err))
+    if (!df2_->draft(df2_taps_, nctx, pos_ - nctx, token, df2_drafts_, df2_probs_, err))
         throw std::runtime_error("DFlash2 draft: " + err);
-    ink::zha_debug_sync(st_, "df2_draft", pos_, df2_n_new_, 0, 0);
+    ink::zha_debug_sync(st_, "df2_draft", pos_, nctx, 0, 0);
     const int nd = std::min(nb - 1, df2_width_);
     for (int i = 0; i < nd; ++i) { h_block_[i].token = df2_drafts_[i]; h_block_[i].prob = df2_probs_[i]; }
     block_n_ = nd;
+}
+
+// keep() has committed the window's first n rows: feed those (all the window's taps are still here) into the
+// drafter's ring, at the positions they were run with, so the next block sees the sequence the target chose.
+void Inkling2::keep_draft(int n) {
+    if (!df2_on() || !df2_pending_) return;
+    df2_pending_ = false;
+    if (!df2_ || !df2_taps_ || df2_pos0_ < 0) return;
+    const int k = (int) std::min<int64_t>({n, 8, buf_rows_});
+    if (k < 1) return;
+    df2_assemble(k, 0);
+    std::string err;
+    if (!df2_->context(df2_taps_, k, df2_pos0_, err))
+        throw std::runtime_error("DFlash2 context: " + err);
+    df2_n_new_ = k;
 }
 
 void Inkling2::note_draft_accept(int accepted) {
@@ -1204,7 +1227,7 @@ void Inkling2::assign_scratch() {
         const size_t E = (size_t) n_embd_;
         ds_tap_ = ds_home_ = fbuf(kDsTaps * n * E);   // every layout swap re-points it (the prompt's batch is lent)
         df2_taps_ = fbuf((size_t) buf_rows_ * 4 * E);
-        if (!df2_ && scratch_) df2_load();
+        if (!df2_ && scratch_ && df2_on()) df2_load();
     }
     if (!side_) {
         cudaStream_t s = nullptr;
@@ -2366,20 +2389,34 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
 void Inkling2::layer_tail(Layer&, int il, int n) {
     tail_rows(il, n);
     if (ds_file_ && il == n_layer_ - 1 && !loopcd_ref_running_) ds_commit(n);
-    if (df2_pack_ && il == n_layer_ - 1 && !loopcd_ref_running_) {
+    if (df2_on() && il == n_layer_ - 1 && !loopcd_ref_running_) {
         output_rows(0, n, ds_tap_ + 3 * (size_t) buf_rows_ * n_embd_);   // tap 4: the post-output_norm state (graph-safe)
-        df2_n_new_ = n; df2_pos0_ = pos_ - n;
-        if (!recording_) ink::zha_debug_sync(st_, "df2_tap4", pos_, n, 0, 0);
-        if (df2_ && !recording_) {   // a prompt batch is not graph-captured: feed the drafter's ring here; decode feeds in df2_guess
-            df2_assemble(n);
-            std::string err;
-            const size_t E4 = (size_t) 4 * n_embd_;
-            for (int off = 0; off < n; off += 8) {   // context() takes at most kRows (8) rows a call
-                const int cn = std::min(8, n - off);
-                if (!df2_->context(df2_taps_ + (size_t) off * E4, cn, pos_ - n + off, err))
-                    throw std::runtime_error("DFlash2 context: " + err);
+        if (std::getenv("STRATA_DF2_DEBUG") != nullptr && !recording_)
+            std::fprintf(stderr, "strata dflash2 taps: pos_=%lld n=%d windowed=%d\n", (long long) pos_, n,
+                         (int) windowed_);
+        if (windowed_) {
+            // A window's rows are not all the sequence's: keep_draft() feeds the ones it keeps, at their positions,
+            // and the taps stay here for it.  A rejected row must not enter the drafter's context.
+            df2_pos0_ = pos_;
+            df2_n_new_ = 0;
+            df2_pending_ = true;
+            if (!recording_) ink::zha_debug_sync(st_, "df2_tap4", pos_, n, 0, 0);
+        } else {
+            df2_pos0_ = pos_;   // the call's first row: pos_ is where run() embedded it
+            df2_n_new_ = n;
+            df2_pending_ = false;
+            if (!recording_) ink::zha_debug_sync(st_, "df2_tap4", pos_, n, 0, 0);
+            if (df2_ && !recording_) {   // a prompt batch is not graph-captured: feed the drafter's ring here
+                df2_assemble(n);
+                std::string err;
+                const size_t E4 = (size_t) 4 * n_embd_;
+                for (int off = 0; off < n; off += 8) {   // context() takes at most kRows (8) rows a call
+                    const int cn = std::min(8, n - off);
+                    if (!df2_->context(df2_taps_ + (size_t) off * E4, cn, pos_ + off, err))
+                        throw std::runtime_error("DFlash2 context: " + err);
+                }
+                if (!recording_) ink::zha_debug_sync(st_, "df2_ctx", pos_, n, 0, 0);
             }
-            if (!recording_) ink::zha_debug_sync(st_, "df2_ctx", pos_, n, 0, 0);
         }
     }
 }
