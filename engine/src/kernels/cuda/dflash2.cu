@@ -965,14 +965,17 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_kernel(Df2Segs segs, const i
         for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
 #pragma unroll UNR
     for (int st = 0; st < steps; ++st) {
-        const bool mask = partial_last && st == steps - 1 && lane >= valid_lanes;   // the reduction's tail: zero, never read out of bounds
+        const bool last = partial_last && st == steps - 1;
+        const bool mask = last && lane >= valid_lanes;   // the reduction's tail: zero, never read out of bounds
+        const int row_u2 = last ? last_blocks * 2 : 32;   // uint2 a row in this step (8 bytes each)
+        const int srow = last ? last_blocks : 16;         // fp16 scales a row in this step
         int4 w[R];
         float dw[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const uint2 raw = mask ? make_uint2(0u, 0u) : wq[(size_t) st * 256 + r * 32];   // 8 rows x 32 lanes x 8 bytes = 2 KB a step
+            const uint2 raw = mask ? make_uint2(0u, 0u) : wq[(size_t) st * 256 + (size_t) r * row_u2];
             w[r] = make_int4((int) (raw.x & 0x0F0F0F0Fu), (int) ((raw.x >> 4) & 0x0F0F0F0Fu), (int) (raw.y & 0x0F0F0F0Fu), (int) ((raw.y >> 4) & 0x0F0F0F0Fu));
-            dw[r] = mask ? 0.0f : __half2float(wd[(size_t) st * 128 + r * 16]);
+            dw[r] = mask ? 0.0f : __half2float(wd[(size_t) st * 128 + (size_t) r * srow]);
         }
         float xs[8];
 #pragma unroll
@@ -1204,7 +1207,9 @@ __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const 
     const Df2Seg sg = df2_pick(segs, row_g);
     const int row0 = row_g - sg.row0;
     const int nb = n_in >> 5;
-    const int steps = nb >> 4;
+    const int steps = Q4 ? (nb + 15) >> 4 : nb >> 4;
+    const int last_blocks = Q4 ? nb - (steps - 1) * 16 : 16;   // the final step is compact, not padded to 512
+    const bool q4_partial = Q4 && last_blocks < 16;
     const int n_in_i4 = n_in >> 4;
     const int4* xq4 = reinterpret_cast<const int4*>(xq);
 
@@ -1220,25 +1225,36 @@ __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const 
     const int tot_i4 = nc * 8;
     const int tot_d = nc * 4;
     for (int st = 0; st < steps; ++st) {
+        const bool last = q4_partial && st == steps - 1;
+        const int valid4 = last ? last_blocks * 2 : 32;   // int4 (32 values) of this step in the activations
+        const int wrow = last ? last_blocks * 16 : 256;   // nibble bytes a row in this step
+        const int srow = last ? last_blocks : 16;         // fp16 scales a row in this step
         for (int s = 0; s < 4; ++s) {
             for (int i = tid; i < tot_i4; i += 128) {
                 const int c = i >> 3;
                 const int k4 = i & 7;
+                const int k = s * 8 + k4;
                 *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) =
-                    __ldg(xq4 + (size_t) (c_base + c) * n_in_i4 + st * 32 + s * 8 + k4);
+                    (last && k >= valid4) ? make_int4(0, 0, 0, 0)
+                                          : __ldg(xq4 + (size_t) (c_base + c) * n_in_i4 + st * 32 + k);
             }
             for (int i = tid; i < tot_d; i += 128) {
                 const int c = i >> 2;
                 const int bi4 = i & 3;
-                s_xd[c][bi4] = __ldg(xd + (size_t) (c_base + c) * nb + st * 16 + s * 4 + bi4);
+                const int bsc = s * 4 + bi4;
+                s_xd[c][bi4] = (last && bsc >= last_blocks)
+                                   ? 0.0f
+                                   : __ldg(xd + (size_t) (c_base + c) * nb + st * 16 + bsc);
             }
             __syncthreads();
 
             const int bi = s * 4 + warp;
+            const bool wmask = last && bi >= last_blocks;   // this block is past the 2304/6912 tail
             uint32_t a0, a1, a2, a3;
             if constexpr (Q4) {
-                const uint4 r0 = __ldg(reinterpret_cast<const uint4*>(base_q0 + (size_t) st * 2048 + g * 256 + bi * 16));
-                const uint4 r1 = __ldg(reinterpret_cast<const uint4*>(base_q1 + (size_t) st * 2048 + g * 256 + bi * 16));
+                const uint4 z4 = make_uint4(0, 0, 0, 0);
+                const uint4 r0 = wmask ? z4 : __ldg(reinterpret_cast<const uint4*>(base_q0 + (size_t) st * 2048 + g * wrow + bi * 16));
+                const uint4 r1 = wmask ? z4 : __ldg(reinterpret_cast<const uint4*>(base_q1 + (size_t) st * 2048 + g * wrow + bi * 16));
                 const uint32_t w0_lo = (tig < 2) ? r0.x : r0.y;
                 const uint32_t w0_hi = (tig < 2) ? r0.z : r0.w;
                 const uint32_t w1_lo = (tig < 2) ? r1.x : r1.y;
@@ -1256,8 +1272,8 @@ __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const 
                 a1 = __ldg(reinterpret_cast<const uint32_t*>(p1 + tig * 4));
                 a3 = __ldg(reinterpret_cast<const uint32_t*>(p1 + 16 + tig * 4));
             }
-            const float dw0 = __half2float(__ldg(base_d0 + (size_t) st * 128 + g * 16 + bi));
-            const float dw1 = __half2float(__ldg(base_d1 + (size_t) st * 128 + g * 16 + bi));
+            const float dw0 = wmask ? 0.0f : __half2float(__ldg(base_d0 + (size_t) st * 128 + g * srow + bi));
+            const float dw1 = wmask ? 0.0f : __half2float(__ldg(base_d1 + (size_t) st * 128 + g * srow + bi));
 
 #pragma unroll
             for (int ct = 0; ct < 8; ++ct) {
@@ -1484,13 +1500,20 @@ __global__ void q4_tile_kernel(const uint8_t* __restrict__ blocks, uint8_t* __re
     const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= count) return;
     const int nb = n_in / 32;
+    const int steps = (nb + 15) / 16;
+    const int last_blocks = nb - (steps - 1) * 16;   // 1..16; 16 when n_in is a multiple of 512
     const int64_t row = b / nb;
     const int blk = (int) (b % nb);
     const int64_t g = row / 8;
     const int r = (int) (row % 8), st = blk / 16, bi = blk % 16;
     const uint8_t* src = blocks + b * 18;
     const uint16_t dh = (uint16_t) src[0] | ((uint16_t) src[1] << 8);
-    dpl[(g * 8 * nb) + (int64_t) st * 128 + r * 16 + bi] = __ushort_as_half(dh);
+    // The final step is compact: last_blocks*16 nibble bytes and last_blocks scales a row, not a padded 512.
+    // The tile then occupies exactly the raw Q4_0 size (n_in/2 and nb bytes a row), so nothing spills into the d plane.
+    const int last = st == steps - 1;
+    const int64_t doff = last ? (int64_t) (steps - 1) * 128 + r * last_blocks + bi
+                              : (int64_t) st * 128 + r * 16 + bi;
+    dpl[(int64_t) g * 8 * nb + doff] = __ushort_as_half(dh);
     for (int half = 0; half < 2; ++half) {   // values half * 16 .. +15 of the block
         uint32_t wd[2];
         for (int w = 0; w < 2; ++w) {   // word w holds values w * 8 .. w * 8 + 7 of the half: byte p = (value w*8+p, value w*8+4+p) as (low, high) nibble
@@ -1502,7 +1525,9 @@ __global__ void q4_tile_kernel(const uint8_t* __restrict__ blocks, uint8_t* __re
             }
             wd[w] = v;
         }
-        uint8_t* o = qs + g * 8 * (n_in / 2) + (int64_t) st * 2048 + r * 256 + (bi * 2 + half) * 8;
+        const int64_t qoff = last ? (int64_t) (steps - 1) * 2048 + r * (last_blocks * 16) + (bi * 2 + half) * 8
+                                  : (int64_t) st * 2048 + r * 256 + (bi * 2 + half) * 8;
+        uint8_t* o = qs + (int64_t) g * 8 * (n_in / 2) + qoff;
         *reinterpret_cast<uint2*>(o) = make_uint2(wd[0], wd[1]);
     }
 }

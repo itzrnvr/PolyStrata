@@ -684,6 +684,27 @@ void Inkling2::df2_guess(int32_t token) {
     if (nctx < 1) return;
     const int off = df2_n_new_ - nctx;
     df2_assemble(nctx, off);
+    if (std::getenv("STRATA_DF2_DEBUG") != nullptr) {
+        static bool probed = false;
+        if (!probed) {
+            probed = true;
+            float t0[2] = {}, t3[2] = {};
+            ck(cudaMemcpy(t0, ds_tap_, 2 * sizeof(float), cudaMemcpyDeviceToHost), "df2 probe");
+            ck(cudaMemcpy(t3, ds_tap_ + 3 * (size_t) buf_rows_ * n_embd_, 2 * sizeof(float), cudaMemcpyDeviceToHost),
+               "df2 probe");
+            std::vector<float> kv;
+            std::vector<int64_t> tags;
+            std::string perr;
+            df2_->debug_ring(kv, tags, perr);
+            long long have = 0;
+            for (int64_t x : tags) have += x >= 0 ? 1 : 0;
+            std::fprintf(stderr,
+                         "strata dflash2 probe: tap0=[%g %g] tap4=[%g %g] ring_have=%lld/%zu tag0=%lld tag2046=%lld tag2047=%lld err=%s\n",
+                         t0[0], t0[1], t3[0], t3[1], have, tags.size(), tags.empty() ? 0 : tags[0],
+                         tags.size() > 2046 ? tags[2046] : -1, tags.size() > 2047 ? tags[2047] : -1,
+                         perr.empty() ? "none" : perr.c_str());
+        }
+    }
     embed(token, df2_anchor_.data());
     ck(cudaMemcpyAsync(df2_stage_, df2_anchor_.data(), (size_t) N * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "df2 anchor");
     rms_norm(df2_stage_, fp(tok_norm_), df2_stage_, N, 1, rms_eps_, st_);
@@ -694,9 +715,31 @@ void Inkling2::df2_guess(int32_t token) {
     ink::zha_debug_sync(st_, "df2_draft", pos_, nctx, 0, 0);
     const int nd = std::min(nb - 1, df2_width_);
     if (std::getenv("STRATA_DF2_DEBUG") != nullptr)
-        std::fprintf(stderr, "strata dflash2 draft: pos=%lld nctx=%d pos0=%lld nd=%d width=%d p0=%.3f p1=%.3f\n",
+        std::fprintf(stderr, "strata dflash2 draft: pos=%lld nctx=%d pos0=%lld nd=%d width=%d p0=%.3f p1=%.3f d0=%d d1=%d\n",
                      (long long) pos_, nctx, (long long) (pos_ - nctx), nd, df2_width_,
-                     nd > 0 ? df2_probs_[0] : 0.f, nd > 1 ? df2_probs_[1] : 0.f);
+                     nd > 0 ? df2_probs_[0] : 0.f, nd > 1 ? df2_probs_[1] : 0.f,
+                     nd > 0 ? df2_drafts_[0] : -1, nd > 1 ? df2_drafts_[1] : -1);
+    if (std::getenv("STRATA_DF2_DEBUG") != nullptr) {
+        static bool probed_after = false;
+        if (!probed_after) {
+            probed_after = true;
+            std::vector<float> rows;
+            std::string derr;
+            if (df2_->debug_rows(rows, derr)) {
+                long long nans = 0, infs = 0;
+                float lo = 1e30f, hi = -1e30f;
+                for (float v : rows) {
+                    if (std::isnan(v)) ++nans;
+                    else if (std::isinf(v)) ++infs;
+                    else { lo = std::min(lo, v); hi = std::max(hi, v); }
+                }
+                std::fprintf(stderr, "strata dflash2 probe2: fn rows=%zu nan=%lld inf=%lld min=%g max=%g\n", rows.size(),
+                             nans, infs, lo, hi);
+            } else {
+                std::fprintf(stderr, "strata dflash2 probe2: %s\n", derr.c_str());
+            }
+        }
+    }
     for (int i = 0; i < nd; ++i) { h_block_[i].token = df2_drafts_[i]; h_block_[i].prob = df2_probs_[i]; }
     block_n_ = nd;
 }
