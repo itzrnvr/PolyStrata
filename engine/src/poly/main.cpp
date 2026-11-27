@@ -614,6 +614,7 @@ struct Session {
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 policy.observe(use.lookup, use.t, right, match, count(use.t, right + 1));
+                engine.note_draft_accept(right);   /// adaptive DFlash2 width (no-op for models without it)
                 if (!more) break;
             }
         }

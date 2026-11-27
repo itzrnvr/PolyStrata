@@ -247,8 +247,8 @@ private:
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;
         uint64_t bytes() const;
-        void truncate(int64_t keep);                      ///< forget the rows of positions >= keep
-        LogChunk& writable(size_t chunk);                 ///< the chunk, allocated or un-shared first
+        void truncate(int64_t keep, int n);                 ///< forget the rows of positions >= keep (n = row width N_)
+        LogChunk& writable(size_t chunk, int n);            ///< the chunk, allocated or un-shared first (n = row width N_)
     };
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last

@@ -680,12 +680,25 @@ void Inkling2::df2_guess(int32_t token) {
     ck(cudaMemcpyAsync(df2_stage_, df2_anchor_.data(), (size_t) N * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "df2 anchor");
     rms_norm(df2_stage_, fp(tok_norm_), df2_stage_, N, 1, rms_eps_, st_);
     std::string err;
+    df2_->set_max_drafts(df2_width_);
     if (!df2_->draft(df2_taps_, df2_n_new_, df2_pos0_, token, df2_drafts_, df2_probs_, err))
         throw std::runtime_error("DFlash2 draft: " + err);
     ink::zha_debug_sync(st_, "df2_draft", pos_, df2_n_new_, 0, 0);
-    const int nd = nb - 1;
+    const int nd = std::min(nb - 1, df2_width_);
     for (int i = 0; i < nd; ++i) { h_block_[i].token = df2_drafts_[i]; h_block_[i].prob = df2_probs_[i]; }
     block_n_ = nd;
+}
+
+void Inkling2::note_draft_accept(int accepted) {
+    if (!df2_) return;
+    const int old = df2_width_;
+    if (accepted < 2) df2_width_ = std::max(3, df2_width_ - 2);   // a cold round: narrow toward 3
+    else df2_width_ = std::min(7, df2_width_ + 1);                // a paying round: widen back to the cap 7
+    if (df2_width_ != old) {
+        df2_->set_max_drafts(df2_width_);
+        std::fprintf(stderr, "strata dflash2 adapt: verify accepted %d -> draft width %d (was %d)\n",
+                     accepted, df2_width_, old);
+    }
 }
 
 void Inkling2::guess_block(int32_t token) {

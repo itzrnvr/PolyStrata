@@ -153,6 +153,7 @@ private:
     bool control_ffn(const float* msg, const Ctrl& c, const Block& B, int rows);
     bool control_ffn_row(const float* msg, const Ctrl& c, const Block& B, int row);
     void guess_block(int32_t token) override;
+    void note_draft_accept(int accepted) override;   ///< adaptive DFlash2 width: narrow when a round accepts < 2
     bool own_blocks() const override { return ds_file_ != nullptr || df2_pack_; }
     // only where moe_card() and layer_tail() are recorded together (whole_rec_), and not with the doorbell, whose
     // experts' sum comes in after the card's
@@ -276,6 +277,7 @@ private:
     float df2_probs_[8] = {};
     int df2_n_new_ = 0;            ///< committed rows the last guess fed the drafter
     int64_t df2_pos0_ = 0;
+    int df2_width_ = 7;            ///< adaptive draft width: start 7, narrow toward 3 when a round accepts < 2, cap 7
     void df2_load();
     void df2_assemble(int n);
     void df2_guess(int32_t token);
