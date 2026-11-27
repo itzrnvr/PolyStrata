@@ -8262,6 +8262,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
         throw;
     }
+    if (!next_) draft_call(n);
     if (next_) {
         hand_on(pos_, n, pass_rows(n));
         next_->eval(tokens, n, want_logits);
@@ -8898,6 +8899,7 @@ void Engine::window(const int32_t* tokens, int t) {
         recorded_ = recorded_ || recorded;
         throw;
     }
+    if (!next_) draft_window(t);
     windowed_ = false;
     snap_bits_ = 0;
     std::copy(tokens, tokens + t, win_tok_);

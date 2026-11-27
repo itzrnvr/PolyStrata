@@ -693,6 +693,10 @@ void Inkling2::df2_guess(int32_t token) {
         throw std::runtime_error("DFlash2 draft: " + err);
     ink::zha_debug_sync(st_, "df2_draft", pos_, nctx, 0, 0);
     const int nd = std::min(nb - 1, df2_width_);
+    if (std::getenv("STRATA_DF2_DEBUG") != nullptr)
+        std::fprintf(stderr, "strata dflash2 draft: pos=%lld nctx=%d pos0=%lld nd=%d width=%d p0=%.3f p1=%.3f\n",
+                     (long long) pos_, nctx, (long long) (pos_ - nctx), nd, df2_width_,
+                     nd > 0 ? df2_probs_[0] : 0.f, nd > 1 ? df2_probs_[1] : 0.f);
     for (int i = 0; i < nd; ++i) { h_block_[i].token = df2_drafts_[i]; h_block_[i].prob = df2_probs_[i]; }
     block_n_ = nd;
 }
@@ -710,6 +714,24 @@ void Inkling2::keep_draft(int n) {
     if (!df2_->context(df2_taps_, k, df2_pos0_, err))
         throw std::runtime_error("DFlash2 context: " + err);
     df2_n_new_ = k;
+}
+
+// eval() ran n rows, and they are the sequence's.  layer_tail() sets this too, but a replayed whole pass does not run
+// its host code: the graph's kernels still write the taps, so the count and the position are all that is missing.
+void Inkling2::draft_call(int n) {
+    if (!df2_on()) return;
+    df2_pos0_ = pos_;
+    df2_n_new_ = n;
+    df2_pending_ = false;
+}
+
+// A window's rows are only candidates: keep() says how many are the sequence's.
+void Inkling2::draft_window(int t) {
+    (void) t;
+    if (!df2_on()) return;
+    df2_pos0_ = pos_;
+    df2_n_new_ = 0;
+    df2_pending_ = true;
 }
 
 void Inkling2::note_draft_accept(int accepted) {

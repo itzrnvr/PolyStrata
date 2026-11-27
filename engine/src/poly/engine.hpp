@@ -380,6 +380,11 @@ public:
     /// are still in the drafter's tap buffer, so a family whose drafter keeps its own context (Inkling 2's DFlash2)
     /// feeds it the n it keeps here, at the rows' positions — not the whole window.
     virtual void keep_draft(int n) { (void) n; }
+    /// The rows of the call eval() just ran are the n the sequence keeps: a family's drafter (Inkling 2's DFlash2)
+    /// takes its taps from them, and a replayed graph does not run layer_tail()'s bookkeeping.
+    virtual void draft_call(int n) { (void) n; }
+    /// A window of t tokens was run; keep_draft() is told how many of them the sequence keeps.
+    virtual void draft_window(int t) { (void) t; }
 
     /// Some files carry a block that guesses ahead: one layer that takes a token and the model's output for the
     /// token before it, and gives what the model would likely say after the token.  drafts(): it is there and runs.

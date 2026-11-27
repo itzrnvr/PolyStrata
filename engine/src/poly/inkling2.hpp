@@ -159,6 +159,8 @@ private:
     /// --no-draft still turns it off.
     bool block_offloaded() const override { return df2_on(); }
     void keep_draft(int n) override;   ///< the pack drafter's context takes the window's kept rows only
+    void draft_call(int n) override;   ///< eval()'s n committed rows (a replayed graph skips layer_tail())
+    void draft_window(int t) override;   ///< a window's rows are candidates: keep_draft() takes the kept ones
     // only where moe_card() and layer_tail() are recorded together (whole_rec_), and not with the doorbell, whose
     // experts' sum comes in after the card's
     bool moe_sum_later(int n) const override { return n >= 1 && n <= kConvFew && whole_rec_ && !bell_; }
