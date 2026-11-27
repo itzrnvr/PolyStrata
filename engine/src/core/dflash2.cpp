@@ -308,6 +308,7 @@ bool Dflash2Drafter::make_streams(std::string& err) {
         timing_ = true;
         cudaEventCreate(&ev_a_);
         cudaEventCreate(&ev_b_);
+        std::fprintf(stderr, "strata dflash2: drafter timing enabled\n");
     }
     return true;
 }
@@ -1254,7 +1255,7 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n_new);
     ms_draft += ms_since(t0);
     ++rounds;
-    if (timing_ && rounds % 5 == 0)   // drafter-only cost per block (GPU ms and wall ms), periodic so a kill still shows it
+    if (timing_ && (rounds % 5 == 0 || rounds == 3))   // drafter-only cost per block (GPU ms and wall ms), periodic so a kill still shows it
         std::fprintf(stderr, "strata dflash2 timing: %lld blocks, draft GPU %.3f ms/block, wall %.3f ms/block (ndraft %d)\n",
                      (long long) rounds, ms_gpu / (double) rounds, ms_draft / (double) rounds, ndraft_);
     return true;
