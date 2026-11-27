@@ -1262,7 +1262,7 @@ protected:
     // missed with, over the run.  Counts repeats and hits (cos >= 0.999) — E1 (reuse the output) lives or dies on it.
     bool e1_gate0_ = false;
     std::vector<std::vector<float>> e1_xref_;   ///< per (layer, expert), the last missed input, n_embd floats
-    long long e1_rep_ = 0, e1_hit_ = 0;
+    long long e1_rep_ = 0, e1_hit_ = 0, e1_cos999_ = 0, e1_cos9999_ = 0, e1_cos99_ = 0;   ///< e1_hit_ = exact (bit-identical)
     double e1_cos_sum_ = 0;
     bool bell_on(int n) const;
     // Where a token alone routes on the card (the doorbell), rows the host takes are routed there too (route_card(),

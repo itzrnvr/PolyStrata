@@ -5864,7 +5864,7 @@ void Engine::bell_job() {
         else
             host[j] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes, w, 0, gs, us};
     }
-    if (e1_gate0_) {   // E1 Gate 0: cos(this miss's input, the input the same (layer,expert) was last missed with)
+    if (e1_gate0_) {   // E1 Gate 0: exact (bit-identical) vs approximate (cos high) reuse of a repeated (layer,expert)
         double xx = 0;
         for (int i = 0; i < n_embd_; ++i) xx += (double) h_x_[(size_t) i] * h_x_[(size_t) i];
         for (int j = 0; j < n; ++j) {
@@ -5877,10 +5877,14 @@ void Engine::bell_job() {
                     rr += (double) ref[(size_t) i] * ref[(size_t) i];
                 }
                 const double cos = rr > 0 ? dot / std::sqrt(xx * rr) : 0.0;
-                ++e1_rep_; e1_cos_sum_ += cos; if (cos >= 0.999) ++e1_hit_;
+                ++e1_rep_; e1_cos_sum_ += cos;
+                if (std::memcmp(h_x_, ref.data(), sizeof(float) * (size_t) n_embd_) == 0) ++e1_hit_;   // exact: output is bit-identical
+                if (cos >= 0.999) ++e1_cos999_;
+                if (cos >= 0.9999) ++e1_cos9999_;
+                if (cos >= 0.99) ++e1_cos99_;
                 if (e1_rep_ % 256 == 0)
-                    std::fprintf(stderr, "strata-poly: E1 gate0: repeats %lld hits %lld (cos>=0.999) R=%.3f mean_cos=%.4f\n",
-                                 e1_rep_, e1_hit_, (double) e1_hit_ / (double) e1_rep_, e1_cos_sum_ / (double) e1_rep_);
+                    std::fprintf(stderr, "strata-poly: E1 gate0: repeats %lld exact %lld cos>=0.9999 %lld cos>=0.999 %lld cos>=0.99 %lld mean_cos=%.4f\n",
+                                 e1_rep_, e1_hit_, e1_cos9999_, e1_cos999_, e1_cos99_, e1_cos_sum_ / (double) e1_rep_);
             }
             if (ref.size() != (size_t) n_embd_) ref.assign(h_x_, h_x_ + n_embd_);
             else std::memcpy(ref.data(), h_x_, sizeof(float) * (size_t) n_embd_);
