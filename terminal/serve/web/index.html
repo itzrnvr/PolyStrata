@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="web/tokens.css">
 <link rel="stylesheet" href="web/components.css">
 <link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/chat.css">
 <script>
   // the theme before the first paint: the saved choice, else the system's
   try {
@@ -21,6 +22,8 @@
 <header class="st-header">
   <a class="st-header__brand" href="https://github.com/simplexai-labs/PolyStrata" target="_blank" rel="noopener noreferrer" title="PolyStrata on GitHub" data-i18n-title="header.github">PolyStrata</a>
   <nav class="st-tabs" role="tablist" aria-label="Views" data-i18n-label="tab.views">
+    <button class="st-tab" role="tab" id="tab-btn-chat" aria-controls="view-chat" aria-selected="false" data-tab="chat">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-chat"/></svg><span data-i18n="tab.chat">Chat</span></button>
     <button class="st-tab" role="tab" id="tab-btn-images" aria-controls="view-images" aria-selected="false" data-tab="images" hidden>
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-image"/></svg><span data-i18n="tab.images">Images</span></button>
     <button class="st-tab" role="tab" id="tab-btn-monitor" aria-controls="view-monitor" aria-selected="true" data-tab="monitor">
@@ -43,6 +46,57 @@
 </header>
 
 <main>
+  <!-- ============================ Chat ============================ -->
+  <section class="view view--chat" id="view-chat" role="tabpanel" aria-labelledby="tab-btn-chat" hidden>
+    <div class="chat">
+      <div class="chat-head">
+        <div class="chat-heading">
+          <span class="card-title" data-i18n="chat.title">Chat</span>
+          <p class="muted small" data-i18n="chat.subtitle">Talk to the model in this browser. The conversation stays in this tab.</p>
+        </div>
+        <button class="st-btn st-btn--secondary" id="chat-new" type="button" title="Start a new chat" data-i18n-title="chat.newTitle">
+          <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-new-chat"/></svg><span data-i18n="chat.new">New chat</span></button>
+      </div>
+      <div class="chat-log" id="chat-log" aria-live="polite">
+        <div class="chat-empty" id="chat-empty">
+          <svg class="st-icon chat-empty__icon"><use href="web/sprite.svg#i-chat"/></svg>
+          <span class="card-title" data-i18n="chat.emptyTitle">Ask the model anything</span>
+          <p class="muted small" data-i18n="chat.emptyText">The answer appears here. The model&rsquo;s thinking is kept in a collapsible block.</p>
+        </div>
+      </div>
+      <form class="chat-form" id="chat-form">
+        <div class="chat-settings">
+          <label class="chat-setting chat-toggle" for="chat-unlimited">
+            <input id="chat-unlimited" type="checkbox" checked>
+            <span data-i18n="chat.unlimited">Unlimited</span>
+          </label>
+          <label class="st-field chat-setting" for="chat-max">
+            <span class="st-label" data-i18n="chat.maxTokens">Max tokens</span>
+            <input class="st-input" id="chat-max" type="number" min="64" max="32768" step="64" value="1024" inputmode="numeric" disabled>
+          </label>
+          <label class="st-field chat-setting" for="chat-temp">
+            <span class="st-label" data-i18n="chat.temperature">Temperature</span>
+            <input class="st-input" id="chat-temp" type="number" min="0" max="2" step="0.1" value="0" inputmode="decimal">
+          </label>
+          <span class="chat-status muted small" id="chat-status" role="status" aria-live="polite"></span>
+          <span class="chat-unlimited-hint muted small" data-i18n="chat.unlimitedHint">No max_tokens cap: the model stops on its own, up to the 256K context.</span>
+        </div>
+        <div class="st-composer">
+          <textarea id="chat-input" rows="3" placeholder="Message the model&hellip;" data-i18n-placeholder="chat.placeholder"
+                    aria-label="Message the model"></textarea>
+          <div class="st-composer__bar">
+            <span class="composer-hint muted small" data-i18n="chat.hint">Enter to send &middot; Shift+Enter for a new line</span>
+            <span class="spacer"></span>
+            <button class="st-btn st-btn--secondary" id="chat-stop" type="button" hidden>
+              <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-stop"/></svg><span data-i18n="chat.stop">Stop</span></button>
+            <button class="st-btn st-btn--primary" id="chat-send" type="submit">
+              <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-send"/></svg><span data-i18n="chat.send">Send</span></button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </section>
+
   <!-- ============================ Images ============================ -->
   <section class="view view--images" id="view-images" role="tabpanel" aria-labelledby="tab-btn-images" hidden>
     <div class="about">
@@ -234,5 +288,6 @@
 <script src="web/i18n.js"></script>
 <script src="web/experts.js"></script>
 <script src="web/app.js"></script>
+<script src="web/chat.js"></script>
 </body>
 </html>
