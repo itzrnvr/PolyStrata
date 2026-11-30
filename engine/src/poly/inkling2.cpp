@@ -389,6 +389,7 @@ void Inkling2::load_geometry() {
     // The index keeps one sequence's leaves, ring and summaries, and has not been run beside the drafter.
     need(!zha_on_ || !ds_file_, "the ZHA index (STRATA_INK_ZHA) runs without --draft-model");
     one_sequence(!zha_on_, "with the ZHA index (STRATA_INK_ZHA)");
+    oracle_tap_setup();   // the routing oracle's taps, before the first graph is recorded
 }
 
 // --draft-model's DSpark drafter: its shape, checked against what guess_block() runs.
@@ -1840,6 +1841,13 @@ void Inkling2::head_part(Layer& L, int il, int n, int part) {
             if (visit == ds_visit_[k]) copy_rows(r_, ds_tap_ + (size_t) k * buf_rows_ * n_embd_, n);
         if (!recording_) ink::zha_debug_sync(st_, "df2_tapcap", pos_, n, 0, 0);
     }
+    // The routing oracle's taps: the hidden states a predictor reads.  The copy is the card's own, so a
+    // recorded graph carries it; the file is written by oracle_tap_dump(), outside any capture.
+    if (oracle_tap_ && n == 1 && (part & 1) && !loopcd_ref_running_) {
+        const int visit = visit_of(il, pass_of(il));
+        if (visit == 6) copy_rows(r_, oracle_tap_, n);
+        else if (visit == 18) copy_rows(r_, oracle_tap_ + n_embd_, n);
+    }
     Slot& S = slots_[(size_t) slot_of(il, pass_of(il))];
     const size_t ne = (size_t) n * n_embd_;
     const int kv = n_kv_ * head_dim_, hq = n_head_ * head_dim_;
@@ -2805,6 +2813,29 @@ void Inkling2::route_cached(const Layer& L, int il, const float* logits, int32_t
     route_by(logits, bias_rl_.data(), ids, w, probs);
 }
 
+// The routing oracle's taps: the two hidden states the I2O2 predictor reads, the state entering layer 6
+// of pass 0 and of pass 1.  One row a token: the position, then the two vectors.
+void Inkling2::oracle_tap_setup() {
+    oracle_tap_checked_ = true;
+    const char* path = std::getenv("STRATA_ORACLE_TAP");
+    if (!path || !path[0]) return;
+    oracle_tap_ = (float*) dmalloc((size_t) 2 * n_embd_ * sizeof(float), "the oracle taps");
+    oracle_tap_file_ = std::fopen(path, "wb");
+    if (!oracle_tap_file_) { oracle_tap_ = nullptr; return; }
+    std::fprintf(stderr, "strata-poly: the oracle's taps: %s (%d floats a tap)\n", path, n_embd_);
+    const int32_t head[4] = {0x314C524F, (int32_t) n_embd_, 2, 0};   // "ORL1", the width, the taps, the pad
+    std::fwrite(head, sizeof head, 1, oracle_tap_file_);
+}
+
+void Inkling2::oracle_tap_dump() {
+    if (!oracle_tap_file_ || !oracle_tap_) return;
+    std::vector<float> h((size_t) 2 * n_embd_);
+    ck(cudaMemcpy(h.data(), oracle_tap_, h.size() * sizeof(float), cudaMemcpyDeviceToHost), "oracle tap");
+    const int64_t p = pos_;
+    std::fwrite(&p, sizeof p, 1, oracle_tap_file_);
+    std::fwrite(h.data(), sizeof(float), h.size(), oracle_tap_file_);
+}
+
 // route_card()'s bias for a few tokens, every layer's, from the experts card_moe() has just put on the card
 void Inkling2::slots_moved() {
     if (!(opt_.cache_bias > 0.f)) return;
@@ -2848,9 +2879,16 @@ bool Inkling2::route_card(int il, int n, int32_t* ids, float* w) {
     return true;
 }
 
+// The looped core's pass and visit of a layer, for the route trace.
+void Inkling2::trace_pass_visit(int il, int* pass, int* visit) const {
+    *pass = pass_of(il);
+    *visit = visit_of(il, *pass);
+}
+
 // No shared expert: the routed experts' sum starts from nothing (where layer_tail() sums them, it starts there).
-void Inkling2::moe_shared(const Layer&, int, int n) {
-    if (moe_sum_later(n)) return;
+// Through the doorbell the ring zeroes it itself (bell_ring_full()), one launch fewer per layer.
+void Inkling2::moe_shared(const Layer& L, int, int n) {
+    if (moe_sum_later(n) || doorbell_route(L)) return;
     ck(cudaMemsetAsync(fo_, 0, (size_t) n * n_embd_ * sizeof(float), cs(st_)), "experts");
 }
 

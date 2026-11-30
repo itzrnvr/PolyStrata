@@ -18,6 +18,7 @@
 #include "inkling2_kernels.hpp"
 #include "inkling2_zha.hpp"
 #include "loopcd.hpp"
+#include <cstdio>
 #include "strata/core/dflash2.hpp"
 
 #include <functional>
@@ -88,7 +89,9 @@ protected:
     void route_cached(const Layer& L, int il, const float* logits, int32_t token, int* ids, float* w,
                       float* tmp) override;
     void slots_moved() override;
+    void oracle_tap_dump() override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
+    void trace_pass_visit(int il, int* pass, int* visit) const override;
     void moe_shared(const Layer& L, int il, int n) override;
 
 private:
@@ -387,6 +390,14 @@ private:
     float* home_[kBlocks + 2] = {};   ///< bl_, bank_ and bank_out_ in the scratch, where carry_at(nullptr) puts them
     float* ds_home_ = nullptr;         ///< ds_tap_ in the scratch, likewise
     static constexpr int kDsTaps = 4;  ///< ds_tap_'s blocks of rows_ rows: three layer runs' inputs, the final state
+    // The routing oracle's taps (STRATA_ORACLE_TAP=<file>): the hidden states the predictor reads, the
+    // state entering layer 6 of pass 0 and of pass 1 (visits 6 and 18).  Off unless the variable names
+    // a file; the copy is the card's own, so a recorded graph carries it, and the file is written
+    // outside any capture.
+    float* oracle_tap_ = nullptr;
+    FILE* oracle_tap_file_ = nullptr;
+    bool oracle_tap_checked_ = false;
+    void oracle_tap_setup();
     void save_slots(int il, int pass, int64_t pos, uint8_t* dst);
     float* in_[3] = {};
     float* xin_[3] = {};

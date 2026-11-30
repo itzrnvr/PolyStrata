@@ -524,6 +524,33 @@ struct Session {
         engine.end_read();
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
+        // Decode-only diagnostics, off unless STRATA_DECODE_STATS says so.  The stats the prompt left behind,
+        // so that what the decode adds is told from what the prompt cost: a 500K request's prompt would
+        // otherwise mask the decode in every summary.  Nothing is printed when this is off.
+        const bool decode_stats = [] {
+#if defined(_WIN32)
+            char* e = nullptr;
+            size_t n = 0;
+            if (_dupenv_s(&e, &n, "STRATA_DECODE_STATS") != 0 || !e) return false;
+            const bool on = e[0] && e[0] != '0';
+            std::free(e);
+            return on;
+#else
+            const char* e = std::getenv("STRATA_DECODE_STATS");
+            return e && e[0] && e[0] != '0';
+#endif
+        }();
+        const strata::poly::Stats stats_prompt = engine.stats();
+        if (decode_stats) {
+            std::fprintf(stderr,
+                         "prompt-stats tokens=%lld gpu=%lld cpu=%lld cpu_ms=%.1f route_wait_ms=%.1f swapped=%lld "
+                         "tail=%lld ahead_sent=%lld ahead_used=%lld batch_cached=%lld batch_staged=%lld prompt_ms=%.1f\n",
+                         (long long)stats_prompt.tokens, (long long)stats_prompt.gpu_experts,
+                         (long long)stats_prompt.cpu_experts, stats_prompt.cpu_ms, stats_prompt.route_wait_ms,
+                         (long long)stats_prompt.swapped_experts, (long long)stats_prompt.tail_experts,
+                         (long long)stats_prompt.ahead_sent, (long long)stats_prompt.ahead_used,
+                         (long long)stats_prompt.batch_cached, (long long)stats_prompt.batch_staged, r.prompt_ms);
+        }
         if (std::strcmp(r.finish, "cancel") == 0) return r;
         if (prefill_only) {
             r.finish = "stop";
@@ -542,10 +569,37 @@ struct Session {
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
             return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
         };
+        // The window the diagnostics count in: 512 tokens of decode, and what the engine did in each of them.
+        constexpr int64_t kStatsWindow = 512;
+        int64_t stats_windows = 0;
+        int64_t stats_window_tokens = 0;
+        double stats_window_ms = 0.0;                 // decode ms at the last window edge
+        strata::poly::Stats stats_window_stats = stats_prompt;
+        const auto stats_window = [&](int64_t upto) {
+            const strata::poly::Stats now = engine.stats();
+            const double now_ms = ms_since(t0);
+            const double wms = now_ms - stats_window_ms;
+            const int64_t wt = upto - stats_window_tokens;
+            stats_window_ms = now_ms;
+            stats_window_tokens = upto;
+            std::fprintf(stderr,
+                         "decode-window %lld tokens=%lld window_tokens=%lld span_ms=%.1f tok_s=%.2f gpu=%lld cpu=%lld "
+                         "cpu_ms=%.1f route_wait_ms=%.1f swapped=%lld tail=%lld\n",
+                         (long long)(++stats_windows), (long long)upto, (long long)wt, wms,
+                         wms > 0 ? 1000.0 * (double)wt / wms : 0.0,
+                         (long long)(now.gpu_experts - stats_window_stats.gpu_experts),
+                         (long long)(now.cpu_experts - stats_window_stats.cpu_experts),
+                         now.cpu_ms - stats_window_stats.cpu_ms,
+                         now.route_wait_ms - stats_window_stats.route_wait_ms,
+                         (long long)(now.swapped_experts - stats_window_stats.swapped_experts),
+                         (long long)(now.tail_experts - stats_window_stats.tail_experts));
+            stats_window_stats = now;
+        };
         // Shows a token.  False when the answer ends with it.
         const auto show = [&](int32_t t) {
             on_token(t);
             ++r.produced;
+            if (decode_stats && r.produced % kStatsWindow == 0) stats_window(r.produced);
             history.push_back(t);
             if (look) repeats.append(t);
             if (is_eos(t)) r.finish = "stop";
@@ -607,6 +661,7 @@ struct Session {
                 if (use.t == 1) {
                     if (card_picks) engine.eval_picks();
                     engine.eval(&t, 1, true);
+                    engine.oracle_tap_dump();   // the routing oracle's taps (STRATA_ORACLE_TAP)
                     kept.read(&t, 1);
                     t = card_picks ? engine.picked(0) : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
@@ -633,6 +688,33 @@ struct Session {
             }
         }
         r.decode_ms = ms_since(t0);
+        if (decode_stats) {
+            if (r.produced % kStatsWindow != 0) stats_window(r.produced);   // the window that did not fill
+            const strata::poly::Stats now = engine.stats();
+            const int64_t d_tokens = now.tokens - stats_prompt.tokens;
+            const int64_t d_gpu = now.gpu_experts - stats_prompt.gpu_experts;
+            const int64_t d_cpu = now.cpu_experts - stats_prompt.cpu_experts;
+            const double d_cpu_ms = now.cpu_ms - stats_prompt.cpu_ms;
+            const double d_wait_ms = now.route_wait_ms - stats_prompt.route_wait_ms;
+            const int64_t d_swap = now.swapped_experts - stats_prompt.swapped_experts;
+            const int64_t d_tail = now.tail_experts - stats_prompt.tail_experts;
+            const int64_t d_ahead_sent = now.ahead_sent - stats_prompt.ahead_sent;
+            const int64_t d_ahead_used = now.ahead_used - stats_prompt.ahead_used;
+            const int64_t d_bcached = now.batch_cached - stats_prompt.batch_cached;
+            const int64_t d_bstaged = now.batch_staged - stats_prompt.batch_staged;
+            const double per = (double)std::max<int64_t>(d_tokens, 1);
+            const int64_t scored = std::max<int64_t>(r.produced - 1, 0);   // the first token came with the prompt
+            std::fprintf(stderr,
+                         "decode-stats produced=%lld decode_ms=%.1f tok_s=%.2f engine_tokens=%lld gpu=%lld cpu=%lld "
+                         "cpu_ms=%.1f cpu_ms_per_token=%.3f route_wait_ms=%.1f route_wait_ms_per_token=%.3f "
+                         "swapped=%lld tail=%lld ahead_sent=%lld ahead_used=%lld batch_cached=%lld batch_staged=%lld "
+                         "windows=%lld\n",
+                         (long long)r.produced, r.decode_ms, r.decode_ms > 0 ? 1000.0 * (double)scored / r.decode_ms : 0.0,
+                         (long long)d_tokens, (long long)d_gpu, (long long)d_cpu, d_cpu_ms, d_cpu_ms / per,
+                         d_wait_ms, d_wait_ms / per, (long long)d_swap, (long long)d_tail,
+                         (long long)d_ahead_sent, (long long)d_ahead_used, (long long)d_bcached, (long long)d_bstaged,
+                         (long long)stats_windows);
+        }
         return r;
     }
 };
@@ -2065,8 +2147,10 @@ void usage() {
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
-                 "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
-                 "                         as a CUDA graph and replayed)\n"
+                 "  --graphs               BANNED on this machine: record a layer's launches once as a CUDA graph and replay\n"
+                 "                         them. Off by default since 30 Nov 2026: the graphs destabilise this PC into a hard\n"
+                 "                         crash or reboot (AGENTS.md, section CUDA graphs). --no-graphs is accepted and is\n"
+                 "                         the default.\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
@@ -2283,6 +2367,7 @@ int main(int argc, char** argv) {
         else if (a == "--any-node") o.stay_near = false;
         else if (a == "--lock-experts") o.lock_experts = true;
         else if (a == "--no-graphs") o.graphs = false;
+        else if (a == "--graphs") o.graphs = true;   // opt-in; banned on this machine, see the help text
         else if (a == "--kv-whole") o.kv_grow = false;
         else if (a == "--kv-resident") o.kv_resident = std::atoi(val());
         else if (a == "--kv") {

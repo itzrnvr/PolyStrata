@@ -897,9 +897,16 @@ __global__ void __launch_bounds__(1024) zha_pick_select_dec_kernel(const float* 
     __syncthreads();
     zha_cap_sel(sel, max_chunks, B, nt);
     __syncthreads();
+    // The count over all threads: thread 0 used to walk every chunk slot alone, about 80 us a call at the 512K cap
+    // (8 calls a token: 0.7 ms of every token).
+    int cnt_mine = 0;
+    for (int c = tid; c < max_chunks; c += nt) cnt_mine += sel[c] != 0;
+    for (int o = 16; o > 0; o >>= 1) cnt_mine += __shfl_xor_sync(0xffffffffu, cnt_mine, o);
+    if (lane == 0) red[w] = (float) cnt_mine;
+    __syncthreads();
     if (tid == 0) {
         int cnt = 0;
-        for (int c = 0; c < max_chunks; ++c) cnt += sel[c] != 0;
+        for (int k = 0; k < (nt >> 5); ++k) cnt += (int) red[k];
         zha_sel_stats[g][0] = nf; zha_sel_stats[g][1] = B; zha_sel_stats[g][2] = cnt; zha_sel_stats[g][3] = __float_as_int(thr);
         zha_sel_stats[g][4] = __float_as_int(lo); zha_sel_stats[g][5] = __float_as_int(hi);
         zha_sel_stats[g][6] = hsum0; zha_sel_stats[g][7] = k0rec;
@@ -2384,6 +2391,25 @@ void zha_build(const float* refs, const ZhaKv& ring, long long n_ring, int c0, i
                                                                         (__half*) khat, (__half*) vhat, bhat, q8n);
 }
 
+// STRATA_ZHA_TIME=<N>: sample every Nth cached decode token and time its ZHA stages with CUDA events.  The pairs
+// are score, pick/plan, tail, the fill wait the tail does not cover, exact, join.  One sync a sample; the running
+// averages print every 32 samples.  Off by default.
+static cudaEvent_t zt_ev[12] = {};
+static double zt_sum[6] = {};
+static long long zt_n = 0, zt_calls = 0, zt_period = 0, zt_printed = 0;
+static bool zt_on = false, zt_ready = false;
+static bool zha_time_on() {
+    if (!zt_ready) {
+        zt_ready = true;
+        const char* e = std::getenv("STRATA_ZHA_TIME");
+        zt_period = e ? std::atoll(e) : 0;
+        zt_on = zt_period > 0;
+        if (zt_on)
+            for (auto& v : zt_ev) cudaEventCreate(&v);
+    }
+    return zt_on;
+}
+
 void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, const ZhaKv& ring, long long n_ring,
                 const uint16_t* khat, const uint16_t* vhat, const float* bhat, int built, int max_chunks, long long pos,
                 int rows, int n_head, int kv_heads, const float* r, const float* table, int extent, int nrel,
@@ -2426,13 +2452,16 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
     const int segs = few ? 32 : 1;
     // an answer's token through the cache with its own kernels (groups of 2 or 3 heads, selections that fit kSmem)
     const bool dec = cached && per > 1 && per <= 3 && (size_t) max_chunks * sizeof(float) <= kSmem;
+    const bool zt = zha_time_on() && dec && (++zt_calls % zt_period == 0);
     if (zdbg_on() && rows <= 4)
         std::fprintf(stderr, "ZHA-PATH rows=%d pos=%lld cached=%d dec=%d per=%d mc=%d P=%d built=%d heads=%d keep=%d cap=%d\n",
                      rows, pos, (int) cached, (int) dec, per, max_chunks, cache ? cache->P : 0, built, wk.heads, (int) keep, cap);
     if (dec && built > 0) {
+        if (zt) cudaEventRecord(zt_ev[0], cs(stream));
         zha_score_dec_kernel<<<dim3(grid(nch, 32), kv_heads), 128, 0, cs(stream)>>>(
             q, (const int8_t*) khat, q8n, bhat, nch, max_chunks, n_head, per, wk.score, wk.rstar, hs);
         ZCK("score_dec");
+        if (zt) cudaEventRecord(zt_ev[1], cs(stream));
     } else if (few && built > 0) {   // a thread a chunk of a group, its heads' scores at once
         zha_score_few_kernel<4><<<dim3(grid(nch, 128), kv_heads, rows), 128, 0, cs(stream)>>>(
             q, (const __half*) khat, q8n, bhat, nch, max_chunks, n_head, per, wk.score, wk.rstar, hs);
@@ -2449,6 +2478,7 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
                 attr = true;
             }
             // a chunk the cache holds gets 1 added to its pick: an answer's tokens keep reading what VRAM has
+            if (zt) cudaEventRecord(zt_ev[2], cs(stream));
             zha_pick_select_dec_kernel<<<kv_heads, 1024, (size_t) max_chunks * sizeof(float), cs(stream)>>>(
                 wk.score, per, hs, max_chunks, pos, z.C, z.recent, z.budget, z.min_chunks, z.max_sel, wk.sel,
                 cache->pmap, 1.f);
@@ -2486,6 +2516,7 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
                                                              cache->owner, cache->stamp, cache->pmap, cache->aux);
             ZCK("assign");
         }
+        if (zt) cudaEventRecord(zt_ev[3], cs(stream));
         const auto fill = [&](cudaStream_t s) {
             zha_fill_q4_kernel<<<dim3(kFillBlocks, kv_heads), 256, 0, s>>>(leaves, wk.cmap, cache->aux, cache->P,
                                                                            cache->pool, max_chunks);
@@ -2521,11 +2552,16 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
         // the tail in segments, then (the fill done) the exact part: the selected chunks, chunk 0 and the recent keys,
         // all joined with the sinks
         constexpr int segs_all = kSegExact + kSegTail;
+        if (zt) cudaEventRecord(zt_ev[4], cs(stream));
         zha_tail_dec_kernel<<<dim3(n_head, kSegTail), 128, 0, cs(stream)>>>(
             wk.score, wk.rstar, wk.sel, (const __half*) vhat, q8n, max_chunks, pos, n_head, kv_heads, z.R, z.C,
             z.recent, hs, sels, wk.S, kSegExact, segs_all);
         ZCK("tail_dec");
+        if (zt) cudaEventRecord(zt_ev[5], cs(stream));
+        if (zt) cudaEventRecord(zt_ev[6], cs(stream));
         cudaStreamWaitEvent(cs(stream), filled, 0);
+        if (zt) cudaEventRecord(zt_ev[7], cs(stream));
+        if (zt) cudaEventRecord(zt_ev[8], cs(stream));
         if (per == 3 && nrel <= 16) {   // a group's three heads in one launch
             zha_exact_dec_group_kernel<<<dim3(kv_heads, kSegExact), 128, 0, cs(stream)>>>(
                 q, cache->pool, wk.cmap, wk.glist, ring, n_ring, max_chunks, pos, n_head, z.C, z.recent, r, table,
@@ -2537,8 +2573,35 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
                 table, extent, nrel, wk.S, segs_all, cache->P);
             ZCK("exact_dec");
         }
+        if (zt) cudaEventRecord(zt_ev[9], cs(stream));
+        if (zt) cudaEventRecord(zt_ev[10], cs(stream));
         zha_join_kernel<<<dim3(rows, n_head), 32, 0, cs(stream)>>>(wk.S, segs_all, n_head, 0, sinks, out);
         ZCK("join_dec");
+        if (zt) cudaEventRecord(zt_ev[11], cs(stream));
+        if (zt) {
+            cudaStreamCaptureStatus zcap = cudaStreamCaptureStatusNone;
+            cudaStreamIsCapturing(cs(stream), &zcap);
+            if (zcap == cudaStreamCaptureStatusNone) {
+                cudaEventSynchronize(zt_ev[11]);
+                const auto el = [&](int a, int b) {
+                    float ms = 0.f;
+                    cudaEventElapsedTime(&ms, zt_ev[a], zt_ev[b]);
+                    return (double) ms;
+                };
+                zt_sum[0] += el(0, 1);    // score
+                zt_sum[1] += el(2, 3);    // pick/plan
+                zt_sum[2] += el(4, 5);    // tail
+                zt_sum[3] += el(6, 7);    // the fill wait the tail did not cover
+                zt_sum[4] += el(8, 9);    // exact
+                zt_sum[5] += el(10, 11);  // join
+                ++zt_n;
+                if (++zt_printed % 32 == 0)
+                    std::fprintf(stderr,
+                                 "ZHA-TIME n=%lld score=%.3f pick=%.3f tail=%.3f fill_wait=%.3f exact=%.3f join=%.3f ms/token\n",
+                                 zt_n, zt_sum[0] / zt_n, zt_sum[1] / zt_n, zt_sum[2] / zt_n, zt_sum[3] / zt_n,
+                                 zt_sum[4] / zt_n, zt_sum[5] / zt_n);
+            }
+        }
         return;
     }
     for (int g = 0; g < kv_heads; ++g) {

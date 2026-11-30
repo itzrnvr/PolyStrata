@@ -1411,11 +1411,17 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
             if (b > best || (b == best && a < at)) best = b, at = a;
         }
+        // Nothing beat -inf: every score is NaN, or all are -inf.  The id must stay inside the expert table, where the
+        // card's slot lookup and the host's doorbell use it unchecked (a damaged weight file gave id n_expert here and
+        // crashed the process); so the pick is expert 0 with a weight that adds nothing.
+        const bool none = at >= n_expert;
+        if (none) at = 0;
         float pw = 0.0f;
 #pragma unroll
         for (int k = 0; k < PER; ++k)
             if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
         pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+        if (none) pw = 0.0f;
         sum += pw;
         if (lane == j) mine = pw, my_id = at;
     }
@@ -3972,12 +3978,19 @@ void far_pull(const FarFetch* fetch, const int* count, int most, size_t bytes, v
 
 __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
                                  const float* __restrict__ w, int n_used, int skip_from, int layer,
-                                 const float* __restrict__ x, float* hx, int n, ExpertBell* bell, uint32_t* seq) {
+                                 const float* __restrict__ x, float* hx, int n, ExpertBell* bell, uint32_t* seq,
+                                 int n_expert, int32_t* uses, float* __restrict__ zero) {
+    if (zero) for (int i = threadIdx.x; i < n; i += blockDim.x) zero[i] = 0.f;   // the sum this layer's experts add into
     __shared__ int jobs;
     if (threadIdx.x == 0) {
+        if (uses)   // count_picks(): every pick, the ones the card holds too
+            for (int k = 0; k < n_used; ++k) {
+                const int e = ids[k];
+                if (e >= 0 && e < n_expert) atomicAdd(&uses[e], 1);
+            }
         int j = 0;
         for (int k = 0; k < n_used && j < kBellJobs; ++k)
-            if (!slots[ids[k]] && k < skip_from) {
+            if (ids[k] >= 0 && ids[k] < n_expert && !slots[ids[k]] && k < skip_from) {
                 bell->e[j] = ids[k];
                 bell->w[j] = w[k];
                 ++j;
@@ -4016,7 +4029,17 @@ __global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restri
 
 void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
                const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream) {
-    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_used, skip_from, layer, x, hx, n, bell, seq);
+    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_used, skip_from, layer, x, hx, n, bell, seq, 0x7fffffff,
+                                                nullptr, nullptr);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_ring: ") + cudaGetErrorString(e));
+}
+
+void bell_ring_full(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
+                    const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, int n_expert, int32_t* uses,
+                    float* zero, void* stream) {
+    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_used, skip_from, layer, x, hx, n, bell, seq, n_expert,
+                                                uses, zero);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring: ") + cudaGetErrorString(e));
 }

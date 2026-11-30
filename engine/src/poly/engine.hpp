@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <map>
 #include <memory>
@@ -103,7 +104,9 @@ struct Options {
                                   ///< program: copied into the pinned mirror (Engine::build_mirror()), or where there
                                   ///< is none, their pages in the file locked (Linux: up to ulimit -l)
     bool stay_near = true;       ///< with several NUMA nodes, keep the CPU threads on the one that holds the experts
-    bool graphs = true;           ///< a token's fixed launches are recorded once, a CUDA graph a layer, and replayed
+    // CUDA graphs are banned on this machine (default changed 30 Nov 2026): here they destabilise the system into a
+    // hard crash or reboot.  Do not turn them on as an optimisation; see AGENTS.md, section "CUDA graphs".
+    bool graphs = false;          ///< off by default; --graphs opts in: a token's fixed launches are recorded once, a CUDA graph a layer, and replayed
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
     int kv_resident = 0;          ///< attention-cache cells kept resident in VRAM (--kv-resident N); 0 = all of them (default)
@@ -436,6 +439,9 @@ public:
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
 
     const Stats& stats() const;
+    /// The routing oracle's taps (STRATA_ORACLE_TAP): the hidden states a predictor reads, written once
+    /// a token.  The architectures with the taps answer; the others do nothing.
+    virtual void oracle_tap_dump() {}
     /// Between requests, and once after the load: of the experts the card has, the pages of the half used most
     /// lately leave this process's working set (after the load only under Options::ram_experts_mib), and so do the
     /// CPU's experts' under Options::ram_experts_mib and cuBLAS's pages; the pinned memory only a long prompt needs
@@ -508,6 +514,8 @@ protected:
     /// through twice: begin_pass() is called before each.
     virtual void load_layer(int il) = 0;
     virtual void begin_pass() {}
+    /// The pass and visit of a layer, for the route trace: the architectures that loop a core say which.
+    virtual void trace_pass_visit(int il, int* pass, int* visit) const { *pass = 0; *visit = il; }
     /// A prompt's calls start (take_prompt()) and end (end_read()): an architecture's own prompt-only VRAM.
     virtual void prompt_begins() {}
     virtual void prompt_ends() {}
@@ -1251,6 +1259,21 @@ protected:
     const int32_t* step_ids_ = nullptr;
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds
+    // The route trace (STRATA_ROUTE_TRACE=<file>): the one-row path's picks, where each expert ran and whether it
+    // counted.  Off by default: the hot path tests one flag.  The picks leave the card by an async copy, and the
+    // ring is drained at a token boundary, so no layer waits on a device-to-host sync of its own.
+    bool trace_checked_ = false;
+    bool trace_routes_ = false;
+    int32_t* h_trace_ids_ = nullptr;              ///< pinned: [token][layer][rank]
+    std::vector<uint64_t> trace_res_;             ///< [token][layer][2]: the experts resident when it routed
+    std::vector<int64_t> trace_pos_;              ///< the position each ring slot holds
+    std::vector<int> trace_pass_, trace_visit_, trace_skip_;   ///< [token][layer]
+    std::vector<uint8_t> trace_wrote_;            ///< [token][layer]: this layer routed
+    int trace_n_ = 0;                             ///< the tokens in the ring since the last drain
+    int64_t trace_last_ = -1;                     ///< the position the last call routed
+    FILE* trace_file_ = nullptr;
+    void trace_route(int il);
+    void trace_drain();
     // card_far_: with most experts cached, a few tokens route on the card even so (card_moe()), and a call's experts
     // the card lacks are copied from their mirror slots into the staging buffer by the card first (moe_card())
     bool card_far_ = false;
@@ -1286,8 +1309,41 @@ protected:
     // routed on the card at all; the second: whether layer L is (moe_card() would find its kernels).
     bool picks_like_alone() const;
     bool picks_like_alone(const Layer& L) const;
+    // This layer's row of the step goes through the doorbell (moe_card() rings it): there the card picks the experts
+    // (route_card()) and the ring copies the experts' input itself, so moe_router()'s copies of the scores and of the
+    // input to the host and moe_shared()'s zeroing of the experts' sum are left out: 96 launches a token.  step()
+    // makes both when moe_card() cannot route the layer after all.  Not inside a recorded graph: what it replays
+    // stays what it was.
+    bool doorbell_route(const Layer& L) const { return bell_ && !opt_.graphs && picks_like_alone(L); }
     void bell_serve();
     void bell_job();
+    /// A layer's ring is launched (layer by layer): answered here by bell_serve(), or by the bell thread, which goes
+    /// on answering while this thread launches (STRATA_BELL_THREAD=1).
+    void bell_layer();
+    /// Where the launching thread may not go on before the card is past the last ring: bell_serve() until it is, or
+    /// with the bell thread a wait for the card (it answers meanwhile).
+    void bell_answered();
+    // STRATA_BELL_THREAD=1: the doorbell's host side on a thread of its own (bell_thread_loop()), so the thread that
+    // launches never waits at a ring.  On this laptop's Windows driver bell_serve() learned of the card's end of a ring
+    // 35 to 55 us late, 48 times a token, and then took 20 to 28 us more before the next visit's first launch: about
+    // 3 ms of a 21 ms token, and on a healthy model the CPU experts' own time (5.9 ms) on top, in the same thread.
+    // The bell's buffers need no lock: the card cannot ring v+1 before bell_add(v) is done, and that waits for the
+    // answer to v; and Workers takes one batch at a time.  Off (the default): bell_serve() on the launching thread.
+    struct BellCounters {
+        double ms = 0;
+        long long n = 0;
+    };
+    std::thread bell_thread_;
+    std::atomic<bool> bell_thread_quit_{false}, bell_thread_on_{false}, bell_thread_busy_{false};
+    std::atomic<uint32_t> bell_thread_seen_{0};
+    std::exception_ptr bell_thread_failed_;
+    BellCounters bell_thread_count_;
+    static bool bell_thread_wanted();
+    void bell_thread_loop();
+    void bell_thread_resume();   ///< a step's start: answer rings from now on
+    void bell_thread_pause();    ///< a step's end: off, and idle; its counts into stats_
+    void bell_thread_check();    ///< a job that failed: its exception is thrown here, on the launching thread
+    void bell_job(BellCounters* to);
     void bell_unwind();
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
     uint8_t* h_stage_[2] = {};                    ///< pinned; filled in turn

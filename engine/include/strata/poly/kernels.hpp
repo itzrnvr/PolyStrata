@@ -302,6 +302,13 @@ struct ExpertBell {
 /// this one, or 0 when there is none).  One block.  CUDA and HIP.
 void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
                const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream);
+/// bell_ring() and, in the same launch, what else a one-row step's ring does (null: left out): first zero[0..n) set to
+/// 0, the sum the ring's layer adds its experts into; then uses[ids[k]] += 1 for every pick k in [0, n_used) whose id
+/// is under n_expert (count_picks()).  A launch costs about 10 us on a laptop's Windows driver, and a step rings 48
+/// times a token, so the three are one.  CUDA and HIP.
+void bell_ring_full(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
+                    const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, int n_expert, int32_t* uses,
+                    float* zero, void* stream);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
 /// copy2() with a third run.  CUDA and HIP only.
