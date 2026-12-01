@@ -1,0 +1,5 @@
+.sympath srv*D:\perf500k\oc\sym*https://msdl.microsoft.com/download/symbols
+.reload
+!analyze -v
+!devobj ffffaf0f8b8a7300
+q
