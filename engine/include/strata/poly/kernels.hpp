@@ -311,6 +311,18 @@ void bell_ring_full(const void* const* slots, const int32_t* ids, const float* w
                     float* zero, void* stream);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
+/// moe_sum() and bell_add() in one launch for the ring path of one row: acc[i] = the weighted sum of the n_used rows
+/// of x (as moe_sum_kernel adds it to a sum that starts at nothing), plus hy[i] once the bell is answered (a ring
+/// seq[1] of 0: the sum alone).  One block.  CUDA and HIP.
+void bell_sum_add(const float* x, const float* w, float* acc, int n, int n_used, const ExpertBell* bell,
+                  const uint32_t* seq, const float* hy, void* stream);
+/// route_rows() for one row and bell_ring() in the same launch: the warp's pick as route_rows() makes it, then
+/// uses[ids[k]] += 1 for every pick with an id under n_expert (count_picks(); uses may be null), then the ring.
+/// rows must be 1.  CUDA and HIP.
+void route_rows_ring(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
+                     const float* escale, bool norm, float w_scale, int32_t* ids, float* w, const void* const* slots,
+                     int skip_from, int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq,
+                     int32_t* uses, void* stream);
 /// copy2() with a third run.  CUDA and HIP only.
 void copy3(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, const void* x2, void* y2, int n2,
            void* stream);

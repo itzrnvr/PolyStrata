@@ -91,6 +91,10 @@ protected:
     void slots_moved() override;
     void oracle_tap_dump() override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
+    /// route_card()'s pick and the doorbell's ring in one launch (route_rows_ring()).
+    void route_card_ring(Layer& L, int il, int n, int32_t* ids, float* w, int n_used, int n_expert, int32_t* uses,
+                         const void* const* slots, int skip_from, const float* x, float* hx, int n_embd,
+                         ExpertBell* bell, uint32_t* seq) override;
     void trace_pass_visit(int il, int* pass, int* visit) const override;
     void moe_shared(const Layer& L, int il, int n) override;
 

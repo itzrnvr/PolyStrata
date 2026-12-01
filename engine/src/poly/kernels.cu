@@ -1347,13 +1347,14 @@ __global__ void geglu_rows_kernel(const float* __restrict__ gate_up, float* __re
 constexpr int ROUTE_PER = 16;   // experts a lane: up to 512
 // The kernel takes PER experts a lane, the fewest that hold the model's: a slot past them is a -inf that changes no
 // pick and no sum, and walking all sixteen made a token's routing 3.5 us on an RTX 5090.
+// One row's pick, by every lane of one warp (route_kernel's work for `row`): route_rows_ring() runs it and then
+// the doorbell's ring in the same block.
 template<int PER>
-
-__global__ void route_kernel(const float* __restrict__ logits, int n_expert, int n_used, int rows, int gate,
-                             float in_scale, const float* __restrict__ bias, const float* __restrict__ escale,
-                             bool norm, float w_scale, int32_t* __restrict__ ids, float* __restrict__ w) {
-    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / WARP, lane = threadIdx.x % WARP;
-    if (row >= rows) return;
+__device__ __forceinline__ void route_row_warp(const float* __restrict__ logits, int n_expert, int n_used, int gate,
+                                               float in_scale, const float* __restrict__ bias,
+                                               const float* __restrict__ escale, bool norm, float w_scale,
+                                               int32_t* __restrict__ ids, float* __restrict__ w, int row) {
+    const int lane = threadIdx.x % WARP;
     const float* lg = logits + size_t(row) * n_expert;
     float p[PER], pick[PER];
     float mx = -INFINITY;
@@ -1432,6 +1433,15 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
     if (w_scale != 0.0f) v *= w_scale;
     ids[size_t(row) * n_used + lane] = my_id;
     w[size_t(row) * n_used + lane] = v;
+}
+
+template<int PER>
+__global__ void route_kernel(const float* __restrict__ logits, int n_expert, int n_used, int rows, int gate,
+                             float in_scale, const float* __restrict__ bias, const float* __restrict__ escale,
+                             bool norm, float w_scale, int32_t* __restrict__ ids, float* __restrict__ w) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / WARP;
+    if (row >= rows) return;
+    route_row_warp<PER>(logits, n_expert, n_used, gate, in_scale, bias, escale, norm, w_scale, ids, w, row);
 }
 
 __global__ void moe_sum_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ acc,
@@ -4027,6 +4037,23 @@ __global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restri
     for (int i = threadIdx.x; i < n; i += blockDim.x) acc[i] += *(volatile const float*) (hy + i);
 }
 
+// The ring path's last two launches in one: moe_sum_kernel's weighted sum of the card's experts, written (the sum
+// starts at nothing), and the host's experts once the bell is answered (bell_add_kernel).  One block, so one thread
+// waits.  As two launches the sum was 0 + sum, then += hy: the same two roundings as sum + hy.
+__global__ void bell_sum_add_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ acc,
+                                    int n, int n_used, const ExpertBell* bell, const uint32_t* __restrict__ seq,
+                                    const float* hy) {
+    const uint32_t s = seq[1];
+    if (threadIdx.x == 0 && s != 0) bell_wait(bell, s);
+    __syncthreads();
+    __threadfence_system();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float t = 0.0f;
+        for (int k = 0; k < n_used; ++k) t += w[k] * x[k * n + i];
+        acc[i] = s != 0 ? t + *(volatile const float*) (hy + i) : t;
+    }
+}
+
 void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
                const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream) {
     bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_used, skip_from, layer, x, hx, n, bell, seq, 0x7fffffff,
@@ -4042,6 +4069,79 @@ void bell_ring_full(const void* const* slots, const int32_t* ids, const float* w
                                                 uses, zero);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring: ") + cudaGetErrorString(e));
+}
+
+// One row's pick and the doorbell's ring in one launch: a step rings 48 times a token and a launch costs about 10 us
+// on a laptop's Windows driver.  route_kernel's warp for row 0 (route_row_warp: the same arithmetic), then every
+// pick's use count (count_picks()), then bell_ring_kernel's from the ids and weights that warp wrote.
+template<int PER>
+__global__ void route_ring_kernel(const float* __restrict__ logits, int n_expert, int n_used, int gate, float in_scale,
+                                  const float* __restrict__ bias, const float* __restrict__ escale, bool norm,
+                                  float w_scale, int32_t* __restrict__ ids, float* __restrict__ w, int32_t* uses,
+                                  const void* const* __restrict__ slots, int skip_from, int layer,
+                                  const float* __restrict__ x, float* hx, int n, ExpertBell* bell, uint32_t* seq) {
+    const int tid = threadIdx.x;
+    if (tid < WARP) {
+        route_row_warp<PER>(logits, n_expert, n_used, gate, in_scale, bias, escale, norm, w_scale, ids, w, 0);
+        if (uses && tid < n_used) {
+            const int e = ids[tid];
+            if (e >= 0 && e < n_expert) atomicAdd(&uses[e], 1);
+        }
+    }
+    __syncthreads();   // the ids and weights the warp wrote are every thread's from here
+    __shared__ int jobs;
+    if (tid == 0) {
+        int j = 0;
+        for (int k = 0; k < n_used && j < kBellJobs; ++k)
+            if (ids[k] >= 0 && ids[k] < n_expert && !slots[ids[k]] && k < skip_from) {
+                bell->e[j] = ids[k];
+                bell->w[j] = w[k];
+                ++j;
+            }
+        jobs = j;
+    }
+    __syncthreads();
+    if (jobs == 0) {
+        if (tid == 0) seq[1] = 0;
+        return;
+    }
+    for (int i = tid; i < n; i += blockDim.x) hx[i] = x[i];
+    __threadfence_system();   // the input and the jobs are the host's before the ring (bell_poke())
+    __syncthreads();
+    if (tid == 0) {
+        bell->layer = layer;
+        bell->n = jobs;
+        __threadfence_system();
+        const uint32_t s = ++seq[0];
+        bell_poke(&bell->ring, s);
+        __threadfence_system();
+        seq[1] = s;
+    }
+}
+
+void route_rows_ring(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
+                     const float* escale, bool norm, float w_scale, int32_t* ids, float* w, const void* const* slots,
+                     int skip_from, int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq,
+                     int32_t* uses, void* stream) {
+    if (rows != 1 || n_expert > ROUTE_PER * WARP || n_used > WARP)
+        throw std::invalid_argument("route_rows_ring: one row, at most 512 experts and 32 a token");
+    const auto launch = [&](auto kernel) {
+        kernel<<<1, 256, 0, cs(stream)>>>(logits, n_expert, n_used, gate, in_scale, bias, escale, norm, w_scale, ids, w,
+                                          uses, slots, skip_from, layer, x, hx, n, bell, seq);
+    };
+    if (n_expert <= 2 * WARP) launch(route_ring_kernel<2>);
+    else if (n_expert <= 4 * WARP) launch(route_ring_kernel<4>);
+    else if (n_expert <= 8 * WARP) launch(route_ring_kernel<8>);
+    else launch(route_ring_kernel<ROUTE_PER>);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("route_rows_ring: ") + cudaGetErrorString(e));
+}
+
+void bell_sum_add(const float* x, const float* w, float* acc, int n, int n_used, const ExpertBell* bell,
+                  const uint32_t* seq, const float* hy, void* stream) {
+    bell_sum_add_kernel<<<1, 768, 0, cs(stream)>>>(x, w, acc, n, n_used, bell, seq, hy);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_sum_add: ") + cudaGetErrorString(e));
 }
 
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream) {

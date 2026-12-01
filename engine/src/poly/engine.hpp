@@ -607,6 +607,22 @@ protected:
         (void) il, (void) n, (void) ids, (void) w;
         return false;
     }
+    /// A one-row step through the doorbell: the card's pick of layer il (route_card()) and the ring in one launch
+    /// where the model has the fused kernel; by default the two.  Only after route_card() took the layer once (so
+    /// moe_card() does not call it again: Layer::card is 1).  uses may be null; no sum is zeroed: the ring path's
+    /// sum is written whole (bell_sum_add()).
+    virtual void route_card_ring(Layer& L, int il, int n, int32_t* ids, float* w, int n_used, int n_expert, int32_t* uses,
+                                 const void* const* slots, int skip_from, const float* x, float* hx, int n_embd,
+                                 ExpertBell* bell, uint32_t* seq) {
+        (void) L;
+#if !defined(STRATA_GPU_METAL)
+        if (!route_card(il, n, ids, w)) throw std::logic_error("route_card_ring: the card does not route this layer");
+        bell_ring_full(slots, ids, w, n_used, skip_from, il, x, hx, n_embd, bell, seq, n_expert, uses, nullptr, st_);
+#else
+        (void) il, (void) n, (void) ids, (void) w, (void) n_used, (void) n_expert, (void) uses, (void) slots, (void) skip_from;
+        (void) x, (void) hx, (void) n_embd, (void) bell, (void) seq;
+#endif
+    }
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
     /// False: run() launches moe_shared() as it is where it replays a layer's other launches (Layer::shared stays

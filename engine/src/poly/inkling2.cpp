@@ -2879,6 +2879,19 @@ bool Inkling2::route_card(int il, int n, int32_t* ids, float* w) {
     return true;
 }
 
+// route_card()'s pick and the doorbell's ring in one launch: the same pick (route_rows_ring() runs route_kernel's
+// warp), then the ring from the ids and weights it wrote.  A launch costs about 10 us on a laptop's Windows driver,
+// and a step rings 48 times a token.
+void Inkling2::route_card_ring(Layer&, int il, int n, int32_t* ids, float* w, int n_used, int n_expert, int32_t* uses,
+                               const void* const* slots, int skip_from, const float* x, float* hx, int n_embd,
+                               ExpertBell* bell, uint32_t* seq) {
+    const Block& B = blocks_[(size_t) il];
+    const float* bias = B.probs_b_dev.p ? fp(B.probs_b_dev) : nullptr;
+    if (cache_b_ && n < kStageRows) bias = cache_b_ + (size_t) il * n_expert_;
+    route_rows_ring(rl_, n_expert_, n_used_, n, 1, 1.f, bias, nullptr, true, w_scale_, ids, w, slots, skip_from, il, x,
+                    hx, n_embd, bell, seq, uses, st_);
+}
+
 // The looped core's pass and visit of a layer, for the route trace.
 void Inkling2::trace_pass_visit(int il, int* pass, int* visit) const {
     *pass = pass_of(il);

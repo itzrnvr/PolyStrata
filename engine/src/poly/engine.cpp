@@ -5822,21 +5822,33 @@ void Engine::trace_drain() {
 bool Engine::moe_card(Layer& L, int il, int n) {
     if (L.card == 0) return false;
     if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
-        !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
+        !kernels::native_mmvq_ids_supported((int) L.d_type)) {
         L.card = 0;
         return false;
     }
+    [[maybe_unused]] const bool rings = bell_ && n == 1;
+    // A layer's first time: route_card() is the test, and its pick is launched.  After that, through the ring, the
+    // pick is part of the ring's launch (route_card_ring()), so the test is not made again.
+    if (!(rings && L.card == 1) && !route_card(il, n, d_ids_, d_wts_)) {
+        L.card = 0;
+        return false;
+    }
+    const bool picked = !(rings && L.card == 1);
     L.card = 1;
     const int rr = n * n_used_;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
-    [[maybe_unused]] const bool rings = bell_ && n == 1;
 #if !defined(STRATA_GPU_METAL)
     if (rings) {   // the doorbell: the misses to the host, a token's place under --tail-skip's
-        // One launch for the ring, the picks' use counts and the zeroing of the experts' sum that moe_shared() left
-        // to it: three launches a layer cost about 30 us of the token on a laptop's Windows driver.
-        bell_ring_full(table, d_ids_, d_wts_, n_used_, opt_.tail_skip > 0 ? opt_.tail_skip : n_used_, il, xn_, h_x_,
-                       n_embd_, h_bell_, d_bell_seq_, n_expert_,
-                       block_pass_ ? nullptr : d_use_ + (size_t) il * n_expert_, doorbell_route(L) ? fo_ : nullptr, st_);
+        // The pick, its use counts and the ring: one launch (route_card_ring()), or the ring alone behind the pick
+        // route_card() launched on the layer's first time.  The experts' sum is not zeroed: bell_sum_add() writes it.
+        const int skip_from = opt_.tail_skip > 0 ? opt_.tail_skip : n_used_;
+        int32_t* const uses = block_pass_ ? nullptr : d_use_ + (size_t) il * n_expert_;
+        if (picked)
+            bell_ring_full(table, d_ids_, d_wts_, n_used_, skip_from, il, xn_, h_x_, n_embd_, h_bell_, d_bell_seq_, n_expert_,
+                           uses, nullptr, st_);
+        else
+            route_card_ring(L, il, n, d_ids_, d_wts_, n_used_, n_expert_, uses, table, skip_from, xn_, h_x_, n_embd_,
+                             h_bell_, d_bell_seq_);
         table = d_zslots_ + (size_t) il * n_expert_;
         trace_route(il);   // the one-row path's picks, for the decode-only ranking (STRATA_ROUTE_TRACE)
     } else if (!all_cached()) {   // card_far_: the experts it lacks, from the mirror into the staging buffer first
@@ -5875,10 +5887,11 @@ bool Engine::moe_card(Layer& L, int il, int n) {
                                 (size_t) n_embd_, lane_slots_, grp, grp != nullptr};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
     if (moe_sum_later(n)) moe_left_ = true;
-    else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
 #if !defined(STRATA_GPU_METAL)
-    if (rings) bell_add(h_bell_, d_bell_seq_, h_cpu_, fo_, n_embd_, st_);   // (bells(): no sum later then)
+    else if (rings)   // the card's experts and, once the host answered, its: one launch (bells(): no sum later)
+        bell_sum_add(d_, d_wts_, fo_, n_embd_, n_used_, h_bell_, d_bell_seq_, h_cpu_, st_);
 #endif
+    else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
     return true;
 }
 
@@ -6004,9 +6017,25 @@ void Engine::bell_job(BellCounters* to) {
             else std::memcpy(ref.data(), h_x_, sizeof(float) * (size_t) n_embd_);
         }
     }
+    // STRATA_BELL_TRACE=<file>: one line a job (layer, experts, sums of the input and of the output, the thread's
+    // floating-point control word), to compare the jobs the launching thread computes with the bell thread's
+    static FILE* trace = [] {
+        const char* t = std::getenv("STRATA_BELL_TRACE");
+        return t && *t ? std::fopen(t, "a") : nullptr;
+    }();
+    double in_sum = 0.0;
+    if (trace) for (int i = 0; i < n_embd_; ++i) in_sum += (double) h_x_[i];
     const Clock::time_point t0 = Clock::now();
     cpu_experts(*workers_, host, n, 1, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, h_x_,
                 clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr, situ_beta_, situ_lb_);
+    if (trace) {
+        double out_sum = 0.0;
+        for (int i = 0; i < n_embd_; ++i) out_sum += (double) h_cpu_[i];
+        std::fprintf(trace, "%u %d %d", h_bell_->ring, il, n);
+        for (int j = 0; j < n; ++j) std::fprintf(trace, " %d:%.9g", h_bell_->e[j], (double) h_bell_->w[j]);
+        std::fprintf(trace, " in=%.17g out=%.17g csr=%x\n", in_sum, out_sum, _mm_getcsr());
+        std::fflush(trace);
+    }
     if (to) {   // the bell thread: its own counts, into stats_ by bell_thread_pause() on the launching thread
         to->ms += ms_since(t0);
         to->n += n;
