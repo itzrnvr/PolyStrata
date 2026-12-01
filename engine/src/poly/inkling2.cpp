@@ -3321,8 +3321,9 @@ void Inkling2::zha_scratch() {
     zw_.stage.vc = (int8_t*) p[4];
     zw_.stage.ks = (uint16_t*) p[5];
     zw_.stage.vs = (uint16_t*) p[6];
-    if (zlend_) {   // an answer's token's own: rows of 4 at most, the same maps and lists
-        const size_t hd = (size_t) 4 * zha_max_chunks_;
+    if (zlend_) {   // an answer's token's own: rows of 4 (or up to 8 for speculative verify), the same maps and lists
+        const int zdec = ink::zha_multi_on() ? std::clamp(opt_.window, 4, 8) : 4;
+        const size_t hd = (size_t) zdec * zha_max_chunks_;
         zwd_ = zw_;
         zwd_.s_floats = size_t(2) << 20;
         zwd_.S = (float*) dmalloc(zwd_.s_floats * sizeof(float), "the index");
@@ -3422,26 +3423,39 @@ void Inkling2::zha_attention(int il, int n) {
     // A jump in the sequence (a new prompt, a restored state, guesses taken back): the ring's rows before the call
     // again from the leaves, and the summaries of the chunks before it from the leaves.
     if (pos_ != S.zpos) {
-        const int64_t refill = std::max<int64_t>(0, pos_ - (zring_ - rows_));
-        if (refill < pos_) {   // 4-bit leaves to the Q8_0 ring
-            ink::q4_to_q8(S.kc, S.ksc, refill, S.rkc, S.rks, refill, zring_, hk, (int) (pos_ - refill), st_);
-            ink::q4_to_q8(S.vc, S.vsc, refill, S.rvc, S.rvs, refill, zring_, hk, (int) (pos_ - refill), st_);
-            ink::zha_debug_sync(st_, "refill", pos_, n, S.zbuilt, S.zcap);
+        // A speculative rejection rewinds pos_ by at most the draft window: rows before pos_ are already
+        // in the ring and sealed chunks before pos_ / C are unchanged in S.zcache.
+        const bool spec_rb = ink::zha_multi_on() && pos_ > 0 && S.zpos > pos_ &&
+                             (S.zpos - pos_) <= std::max(opt_.window, 16) &&
+                             (S.zpos - pos_) < (zring_ - zha_.recent - 2 * C) &&
+                             S.zbuilt >= (int) (pos_ / C);
+        if (spec_rb) {
+            const int old_built = S.zbuilt;
+            S.zbuilt = std::min(S.zbuilt, (int) (pos_ / C));
+            if (old_built > S.zbuilt)
+                ink::zha_cache_evict_from(S.zcache, n_kv_, zha_max_chunks_, S.zbuilt, st_);
+        } else {
+            const int64_t refill = std::max<int64_t>(0, pos_ - (zring_ - rows_));
+            if (refill < pos_) {   // 4-bit leaves to the Q8_0 ring
+                ink::q4_to_q8(S.kc, S.ksc, refill, S.rkc, S.rks, refill, zring_, hk, (int) (pos_ - refill), st_);
+                ink::q4_to_q8(S.vc, S.vsc, refill, S.rvc, S.rvs, refill, zring_, hk, (int) (pos_ - refill), st_);
+                ink::zha_debug_sync(st_, "refill", pos_, n, S.zbuilt, S.zcap);
+            }
+            S.zbuilt = std::min(S.zbuilt, (int) (pos_ / C));
+            ink::zha_cache_clear(S.zcache, n_kv_, zha_max_chunks_, st_);
+            // the read under way's end too: its start (prompt_begins()) gave the room for all of it
+            const int want = (int) (std::max<int64_t>(pos_ + n, read_end_) / C) + 1;
+            if (zgrow_ && !zread_full_ && S.zcap > zcap0_ && 4 * want <= S.zcap) {   // a short context again
+                int cap = zcap0_;
+                while (cap < want) cap *= 2;
+                zha_recap(S, std::min(cap, zha_max_chunks_));
+            }
+            zha_room(S, (int) (pos_ / C));
+            ink::zha_build(S.zrefs, leaves, (int64_t) opt_.max_context + 1, S.zbuilt, (int) (pos_ / C), C, zha_.R, n_kv_,
+                           zha_max_chunks_, S.zk, S.zv, S.zb, st_, zha_q8n(S.zcap));
+            ink::zha_debug_sync(st_, "build_jump", pos_, n, S.zbuilt, S.zcap);
+            S.zbuilt = (int) (pos_ / C);
         }
-        S.zbuilt = std::min(S.zbuilt, (int) (pos_ / C));
-        ink::zha_cache_clear(S.zcache, n_kv_, zha_max_chunks_, st_);
-        // the read under way's end too: its start (prompt_begins()) gave the room for all of it
-        const int want = (int) (std::max<int64_t>(pos_ + n, read_end_) / C) + 1;
-        if (zgrow_ && !zread_full_ && S.zcap > zcap0_ && 4 * want <= S.zcap) {   // a short context again
-            int cap = zcap0_;
-            while (cap < want) cap *= 2;
-            zha_recap(S, std::min(cap, zha_max_chunks_));
-        }
-        zha_room(S, (int) (pos_ / C));
-        ink::zha_build(S.zrefs, leaves, (int64_t) opt_.max_context + 1, S.zbuilt, (int) (pos_ / C), C, zha_.R, n_kv_,
-                       zha_max_chunks_, S.zk, S.zv, S.zb, st_, zha_q8n(S.zcap));
-        ink::zha_debug_sync(st_, "build_jump", pos_, n, S.zbuilt, S.zcap);
-        S.zbuilt = (int) (pos_ / C);
     }
     const int done = (int) ((pos_ + n) / C);   // the chunks the call completes: from the ring
     zha_room(S, done);
@@ -3452,7 +3466,12 @@ void Inkling2::zha_attention(int il, int n) {
     S.zpos = pos_ + n;
     // an answer's token through the chunk cache takes its own small buffers; anything else the prompt's (a
     // prompt's read maps them at its start: take_prompt())
-    const bool small = zlend_ && n == 1 && zha_pool_ > 0;
+    const int per_h = n_head_ / n_kv_;
+    const bool can_multi = ink::zha_multi_on() && per_h > 1 && per_h <= 3 &&
+                           (size_t) zha_max_chunks_ * sizeof(float) <= 64 * 1024 + 4096 &&
+                           1 + std::min(zha_.max_sel, zha_max_chunks_) <= zha_pool_;
+    const int zdec_max = can_multi ? std::clamp(opt_.window, 4, 8) : 1;
+    const bool small = zlend_ && n >= 1 && n <= zdec_max && zha_pool_ > 0;
     if (zlend_ && !small && !zwide_) zha_widen(false);
     ink::ZhaWork wkp = zw_;
     if (zlend_) wkp.heads = zkeep_now_;   // KEEP where the staging is every head's

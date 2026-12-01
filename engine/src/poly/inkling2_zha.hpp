@@ -78,8 +78,14 @@ struct ZhaCache {
 /// STRATA_ZHA_DEBUG=1: sync after a launch, name the faulting one (pos/rows/built/cap in the message).
 void zha_debug_sync(void* stream, const char* tag, long long pos, int rows, int built, int cap);
 
+/// STRATA_ZHA_MULTI (default 1): fast multi-row cached decode and rollback-safe ZHA.
+bool zha_multi_on();
+
 /// Forget every chunk the cache holds (the sequence jumped: the leaves may hold other rows now).
 void zha_cache_clear(ZhaCache& cache, int kv_heads, int max_chunks, void* stream);
+
+/// Forget only chunks >= from_chunk (speculative rollback across a chunk boundary).
+void zha_cache_evict_from(ZhaCache& cache, int kv_heads, int max_chunks, int from_chunk, void* stream);
 
 /// The summaries of chunks [c0, c1) of a full layer's slot, from its ring (key j at j % n_ring): per KV head g and
 /// reference r (refs [kv_heads][R][128]), khat = sum softmax(q_r.k / sqrt 128) k, vhat the values with the same
