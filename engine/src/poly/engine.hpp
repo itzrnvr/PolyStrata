@@ -617,7 +617,7 @@ protected:
         (void) L;
 #if !defined(STRATA_GPU_METAL)
         if (!route_card(il, n, ids, w)) throw std::logic_error("route_card_ring: the card does not route this layer");
-        bell_ring_full(slots, ids, w, n_used, skip_from, il, x, hx, n_embd, bell, seq, n_expert, uses, nullptr, st_);
+        bell_ring_full(slots, ids, w, n_used, skip_from, il, x, hx, n_embd, bell, seq, n_expert, uses, nullptr, st_, n);
 #else
         (void) il, (void) n, (void) ids, (void) w, (void) n_used, (void) n_expert, (void) uses, (void) slots, (void) skip_from;
         (void) x, (void) hx, (void) n_embd, (void) bell, (void) seq;

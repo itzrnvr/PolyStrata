@@ -285,7 +285,7 @@ void far_pull(const FarFetch* fetch, const int* count, int most, size_t bytes, v
 /// v0.2.19's Inkling hybrid mode (engine/src/inkling2/cuda/ink_hybrid.cuh): the card rings it with the experts it
 /// lacks and goes on with its own, the host computes those and answers, and the card waits for the answer only where
 /// it adds their sum.  Its fields are each a cache line from the others'.
-constexpr int kBellJobs = 32;
+constexpr int kBellJobs = 64;
 struct ExpertBell {
     volatile uint32_t ring;    ///< the card's rings so far; a new value is a new job
     uint32_t pad0[15];
@@ -293,9 +293,10 @@ struct ExpertBell {
     uint32_t pad1[15];
     volatile uint32_t abort;   ///< the host gave up: every wait ends at once
     uint32_t pad2[15];
-    int32_t layer, n;          ///< the job: layer and how many experts
+    int32_t layer, n, rows;    ///< the job: layer, how many experts, how many token rows (1..8)
     int32_t e[kBellJobs];      ///< their ids
     float w[kBellJobs];        ///< their router weights
+    int16_t row[kBellJobs];    ///< each job's token row in [0, rows)
 };
 /// One token's picks ids[0..n_used) with weights w at layer `layer`: the ones whose slots[] entry is null, at a place
 /// under skip_from, go into the bell, x (n floats) into hx, and the bell rings (seq[0] counts the rings; seq[1] is
@@ -308,14 +309,14 @@ void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int
 /// times a token, so the three are one.  CUDA and HIP.
 void bell_ring_full(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
                     const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, int n_expert, int32_t* uses,
-                    float* zero, void* stream);
+                    float* zero, void* stream, int rows = 1);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
 /// moe_sum() and bell_add() in one launch for the ring path of one row: acc[i] = the weighted sum of the n_used rows
 /// of x (as moe_sum_kernel adds it to a sum that starts at nothing), plus hy[i] once the bell is answered (a ring
 /// seq[1] of 0: the sum alone).  One block.  CUDA and HIP.
 void bell_sum_add(const float* x, const float* w, float* acc, int n, int n_used, const ExpertBell* bell,
-                  const uint32_t* seq, const float* hy, void* stream);
+                  const uint32_t* seq, const float* hy, void* stream, int rows = 1);
 /// route_rows() for one row and bell_ring() in the same launch: the warp's pick as route_rows() makes it, then
 /// uses[ids[k]] += 1 for every pick with an id under n_expert (count_picks(); uses may be null), then the ring.
 /// rows must be 1.  CUDA and HIP.

@@ -3891,9 +3891,10 @@ void Engine::shared_scratch() {
     xn_ = fbuf(e);
     ao_ = fbuf(e);
     fo_ = fbuf(e);
-    g_ = fbuf(ff);   // a routed expert's gate and up rows come out of one launch, back to back
+    const size_t ff_exp = std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_);
+    g_ = fbuf(ff_exp);   // a routed expert's gate and up rows come out of one launch, back to back
     u_ = fbuf(ff);
-    h_ = fbuf(ff);
+    h_ = fbuf(ff_exp);
     d_ = fbuf((size_t) card_rows() * n_embd_);   // the routed experts of a few tokens, until they are added up
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
@@ -5827,7 +5828,7 @@ bool Engine::moe_card(Layer& L, int il, int n) {
         L.card = 0;
         return false;
     }
-    [[maybe_unused]] const bool rings = bell_ && n == 1;
+    [[maybe_unused]] const bool rings = bell_ && (n == 1 || (n <= kCpuRows && n * n_used_ <= kBellJobs));
     // A layer's first time: route_card() is the test, and its pick is launched.  After that, through the ring, the
     // pick is part of the ring's launch (route_card_ring()), so the test is not made again.
     if (!(rings && L.card == 1) && !route_card(il, n, d_ids_, d_wts_)) {
@@ -5846,12 +5847,12 @@ bool Engine::moe_card(Layer& L, int il, int n) {
         int32_t* const uses = block_pass_ ? nullptr : d_use_ + (size_t) il * n_expert_;
         if (picked)
             bell_ring_full(table, d_ids_, d_wts_, n_used_, skip_from, il, xn_, h_x_, n_embd_, h_bell_, d_bell_seq_, n_expert_,
-                           uses, nullptr, st_);
+                           uses, nullptr, st_, n);
         else
             route_card_ring(L, il, n, d_ids_, d_wts_, n_used_, n_expert_, uses, table, skip_from, xn_, h_x_, n_embd_,
                              h_bell_, d_bell_seq_);
         table = d_zslots_ + (size_t) il * n_expert_;
-        trace_route(il);   // the one-row path's picks, for the decode-only ranking (STRATA_ROUTE_TRACE)
+        if (n == 1) trace_route(il);   // the one-row path's picks, for the decode-only ranking (STRATA_ROUTE_TRACE)
     } else if (!all_cached()) {   // card_far_: the experts it lacks, from the mirror into the staging buffer first
         far_plan(table, d_far_ + (size_t) il * n_expert_, d_ids_, rr, n_expert_, stage_, ahead_stride_, d_tab_,
                  d_fetch_, d_nfetch_, st_);
@@ -5890,7 +5891,7 @@ bool Engine::moe_card(Layer& L, int il, int n) {
     if (moe_sum_later(n)) moe_left_ = true;
 #if !defined(STRATA_GPU_METAL)
     else if (rings)   // the card's experts and, once the host answered, its: one launch (bells(): no sum later)
-        bell_sum_add(d_, d_wts_, fo_, n_embd_, n_used_, h_bell_, d_bell_seq_, h_cpu_, st_);
+        bell_sum_add(d_, d_wts_, fo_, n_embd_, n_used_, h_bell_, d_bell_seq_, h_cpu_, st_, n);
 #endif
     else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
     return true;
@@ -5901,7 +5902,12 @@ bool Engine::bell_on(int n) const {
     (void) n;
     return false;
 #else
-    return n == 1 && h_bell_ && !all_cached() && !card_far_ && !pool_ && !split_ && !block_pass_ && !opt_.dump;
+    static const bool multi_ok = [] {
+        const char* e = std::getenv("STRATA_BELL_MULTI");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    const bool rows_ok = n == 1 || (multi_ok && n > 1 && n <= kCpuRows && n * n_used_ <= kBellJobs);
+    return rows_ok && h_bell_ && !all_cached() && !card_far_ && !pool_ && !split_ && !block_pass_ && !opt_.dump;
 #endif
 }
 
@@ -5981,16 +5987,18 @@ void Engine::bell_job() { bell_job(nullptr); }
 
 void Engine::bell_job(BellCounters* to) {
     const int il = h_bell_->layer, n = std::min<int>(h_bell_->n, kBellJobs);
+    const int m = std::clamp<int>(h_bell_->rows, 1, kCpuRows);
     const Layer& L = layers_[(size_t) il];
     CpuExpert host[kBellJobs];
     for (int j = 0; j < n; ++j) {
         const size_t e = (size_t) h_bell_->e[j];
+        const int row = m > 1 ? std::clamp<int>(h_bell_->row[j], 0, m - 1) : 0;
         const float w = L.h_s_down.empty() ? h_bell_->w[j] : h_bell_->w[j] * L.h_s_down[e];   // NVFP4's down scale
         const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
-        if (const uint8_t* m = mirror(il, (int) e))
-            host[j] = {m, m + L.gu_bytes, m + L.gu2(), w, 0, gs, us};
+        if (const uint8_t* mp = mirror(il, (int) e))
+            host[j] = {mp, mp + L.gu_bytes, mp + L.gu2(), w, row, gs, us};
         else
-            host[j] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes, w, 0, gs, us};
+            host[j] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes, w, row, gs, us};
     }
     if (e1_gate0_) {   // E1 Gate 0: exact (bit-identical) vs approximate (cos high) reuse of a repeated (layer,expert)
         double xx = 0;
@@ -6027,7 +6035,7 @@ void Engine::bell_job(BellCounters* to) {
     double in_sum = 0.0;
     if (trace) for (int i = 0; i < n_embd_; ++i) in_sum += (double) h_x_[i];
     const Clock::time_point t0 = Clock::now();
-    cpu_experts(*workers_, host, n, 1, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, h_x_,
+    cpu_experts(*workers_, host, n, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, h_x_,
                 clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr, situ_beta_, situ_lb_);
     if (trace) {
         double out_sum = 0.0;
@@ -7623,8 +7631,9 @@ void Engine::run(const int32_t* tokens, int n) {
     // (picks_like_alone() implies the window is not on the card: card_moe(n) has neither the doorbell nor
     // card_routes() for it.  Not in halves, whose two halves would share h_ids_: they need reads_by_layer(), which
     // no family with the doorbell has.)
-    const bool halves = n > 1 && windowed_ && !card_routes() && halves_;
-    const bool like_alone = n > 1 && windowed_ && !halves && picks_like_alone();
+    const bool bell_now = bell_on(n);
+    const bool halves = n > 1 && windowed_ && !card_routes() && !bell_now && halves_;
+    const bool like_alone = n > 1 && windowed_ && !halves && !bell_now && picks_like_alone();
     bool card_picks = false;   // the layer up() took last is routed on the card for moe()
     const auto up = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
@@ -7636,7 +7645,7 @@ void Engine::run(const int32_t* tokens, int n) {
         if (!L.moe || batched(L, m)) return;
         // the picks straight into the pinned memory moe() reads: a launch less than d_ids_ and copy2()
         card_picks = like_alone && picks_like_alone(L) && route_card(il, m, h_ids_, h_wts_);
-        ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        if (!doorbell_route(L)) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
         if (replay && shared_recorded()) replayed(L.shared, rec, [&] { moe_shared(L, il, m); });
         else moe_shared(L, il, m);
     };
@@ -7987,7 +7996,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     } bell_off{*this};
     const bool card = R < kStageRows && card_moe(R);
     // a token alone is routed on the card (the doorbell, bell_on()), so the rows the host takes are too (below)
-    const bool like_alone = R > 1 && !guesses && picks_like_alone();
+    const bool like_alone = R > 1 && !guesses && !bell_ && picks_like_alone();
     // an architecture that takes the rows in one head: their sequences and positions while it does
     std::vector<Row> rows;
     if (batch_heads())
