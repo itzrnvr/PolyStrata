@@ -187,6 +187,11 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
+    uint8_t* cb_pred_h_ = nullptr;  ///< host-pinned selector codebooks (STRATA_DF2_HOST_CB=1, -55 MiB VRAM)
+    uint8_t* cb_pred_d_ = nullptr;
+    uint8_t* cb_succ_h_ = nullptr;
+    uint8_t* cb_succ_d_ = nullptr;
+    bool kv_bf16_ = false;          ///< kring_/vring_ stored as BF16 uint16_t (STRATA_DF2_KV_BF16=1, -40 MiB VRAM)
     float* landing_ = nullptr;
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
